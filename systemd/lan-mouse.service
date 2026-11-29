@@ -1,0 +1,13 @@
+[Unit]
+Description=OmaLeap (lan-mouse Wayland Software KVM)
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/lan-mouse --capture-backend layer-shell --emulation-backend wlroots daemon
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

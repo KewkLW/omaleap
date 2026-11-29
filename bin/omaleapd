@@ -1,0 +1,504 @@
+#!/usr/bin/env python3
+"""omaleapd: lightweight LAN/Tailscale discovery, pairing & clipboard daemon for OmaLeap."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import http.server
+import json
+import os
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import omaleap_lib as lib  # noqa: E402
+
+MAX_PAIR_BODY_BYTES = 4096
+MAX_CLIP_TEXT_BYTES = 256 * 1024
+MAX_CLIP_BODY_BYTES = 320 * 1024
+PAIR_LOCK = threading.Lock()
+
+CLIP_STATE_LOCK = threading.Lock()
+LAST_CLIP_HASH = ""
+LAST_CLIP_TS = 0.0
+PEER_FP_CACHE: dict[str, str] = {}
+
+
+def notify(title: str, body: str) -> None:
+    if shutil.which("omarchy-notification-send"):
+        subprocess.Popen(
+            ["omarchy-notification-send", title, body],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    elif shutil.which("notify-send"):
+        subprocess.Popen(
+            ["notify-send", title, body],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+
+def prompt_user_accept(hostname: str, code: str, edge: str, remote_ip: str) -> bool:
+    """Show an interactive Yes/No prompt on the user's desktop."""
+    title = "OmaLeap"
+    msg = (
+        f"{hostname} ({remote_ip}) wants to link with this machine.\n\n"
+        f"Verification code: {code}\n"
+        f"Edge on this machine: {edge}\n\n"
+        f"Allow keyboard & mouse control?"
+    )
+    notify(title, f"{hostname} wants to link (code {code})")
+    if shutil.which("zenity"):
+        try:
+            r = subprocess.run(
+                [
+                    "zenity",
+                    "--question",
+                    "--title", title,
+                    "--text", msg,
+                    "--ok-label", "Allow",
+                    "--cancel-label", "Decline",
+                    "--timeout", "60",
+                    "--width", "380",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=65,
+            )
+            return r.returncode == 0
+        except Exception:
+            return False
+    return False
+
+
+def write_pending(data: dict | None) -> None:
+    lib.RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    if data is None:
+        lib.PENDING_PATH.unlink(missing_ok=True)
+        return
+    tmp = lib.PENDING_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    tmp.replace(lib.PENDING_PATH)
+
+
+def set_local_clipboard(text: str) -> None:
+    global LAST_CLIP_HASH, LAST_CLIP_TS
+    h = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    with CLIP_STATE_LOCK:
+        LAST_CLIP_HASH = h
+        LAST_CLIP_TS = time.monotonic()
+    # wl-copy forks into the background to serve Wayland paste requests, so Popen + stdin.write + close
+    proc = subprocess.Popen(
+        ["wl-copy", "--type", "text/plain;charset=utf-8"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    assert proc.stdin is not None
+    proc.stdin.write(text.encode("utf-8"))
+    proc.stdin.close()
+
+
+def resolve_peer_fp(ip: str, port: int) -> str | None:
+    cached = PEER_FP_CACHE.get(ip)
+    if cached:
+        return cached
+    try:
+        with urllib.request.urlopen(f"http://{ip}:{port}/info", timeout=0.6) as resp:
+            info = json.loads(resp.read(4096).decode("utf-8"))
+            fp = str(info.get("fingerprint") or "").lower()
+            if lib.valid_fingerprint(fp):
+                PEER_FP_CACHE[ip] = fp
+                return fp
+    except Exception:
+        pass
+    return None
+
+
+def push_clipboard_to_peers(text: str) -> None:
+    cfg = lib.load_config()
+    if not cfg.get("clipboard", True) or cfg.get("paused"):
+        return
+    local_fp = lib.get_fingerprint()
+    if not local_fp:
+        return
+    clients = [c for c in lib.lan_mouse_clients() if c["active"]]
+    if not clients:
+        return
+
+    text_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    ts = int(time.time())
+    port = cfg["pair_port"]
+    auth_fps = lib.authorized_fingerprints()
+
+    for c in clients:
+        ips = c["ips"]
+        if cfg["mode"] == "tailscale-only":
+            ips = [ip for ip in ips if ip.startswith("100.")]
+        else:
+            # Prefer LAN IP first, then Tailscale IP
+            ips = sorted(ips, key=lambda x: x.startswith("100."))
+        for ip in ips:
+            peer_fp = resolve_peer_fp(ip, port)
+            if not peer_fp or peer_fp not in auth_fps:
+                continue
+            sig = lib.clipboard_hmac(local_fp, peer_fp, ts, text_hash)
+            payload = json.dumps({
+                "sender_fp": local_fp,
+                "ts": ts,
+                "sha256": text_hash,
+                "sig": sig,
+                "text": text,
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                f"http://{ip}:{port}/clipboard",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=1.0) as resp:
+                    if resp.status == 200:
+                        break
+            except Exception:
+                continue
+
+
+def run_clipboard_watcher(stop_event: threading.Event) -> None:
+    if not shutil.which("wl-paste") or not shutil.which("wl-copy"):
+        return
+    global LAST_CLIP_HASH, LAST_CLIP_TS
+
+    while not stop_event.is_set():
+        proc = None
+        try:
+            proc = subprocess.Popen(
+                ["wl-paste", "--watch", "echo", "CLIP_CHANGED"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                if stop_event.is_set():
+                    break
+                if line.strip() != "CLIP_CHANGED":
+                    continue
+                cfg = lib.load_config()
+                if not cfg.get("clipboard", True) or cfg.get("paused"):
+                    continue
+                try:
+                    types_raw = subprocess.check_output(
+                        ["wl-paste", "--list-types"],
+                        text=True,
+                        timeout=1.5,
+                        stderr=subprocess.DEVNULL,
+                    )
+                except Exception:
+                    continue
+                types = {t.strip() for t in types_raw.splitlines() if t.strip()}
+                # Never sync password-manager sensitive clipboard entries
+                if "x-kde-passwordManagerHint" in types:
+                    continue
+                if not any(t.startswith("text/plain") or t in ("UTF8_STRING", "STRING") for t in types):
+                    continue
+                try:
+                    raw = subprocess.check_output(
+                        ["wl-paste", "--no-newline", "--type", "text/plain"],
+                        timeout=1.5,
+                        stderr=subprocess.DEVNULL,
+                    )
+                except Exception:
+                    continue
+                if not raw or len(raw) > MAX_CLIP_TEXT_BYTES:
+                    continue
+                try:
+                    text = raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    continue
+                h = hashlib.sha256(raw).hexdigest()
+                with CLIP_STATE_LOCK:
+                    if h == LAST_CLIP_HASH and (time.monotonic() - LAST_CLIP_TS) < 5.0:
+                        continue
+                    LAST_CLIP_HASH = h
+                    LAST_CLIP_TS = time.monotonic()
+                threading.Thread(target=push_clipboard_to_peers, args=(text,), daemon=True).start()
+        except Exception:
+            pass
+        finally:
+            if proc and proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except Exception:
+                    proc.kill()
+        if not stop_event.is_set():
+            stop_event.wait(2.0)
+
+
+class PairHandler(http.server.BaseHTTPRequestHandler):
+    server_version = "omaleapd/0.1"
+
+    def log_message(self, fmt: str, *args) -> None:
+        sys.stderr.write(f"[omaleapd] {self.address_string()} - {fmt % args}\n")
+        sys.stderr.flush()
+
+    def _send_json(self, status: int, payload: dict) -> None:
+        raw = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self) -> None:
+        if self.path == "/info":
+            self._send_json(200, lib.local_node_info())
+        else:
+            self._send_json(404, {"error": "not_found"})
+
+    def _handle_clipboard(self) -> None:
+        cfg = lib.load_config()
+        if not cfg.get("clipboard", True) or cfg.get("paused"):
+            self._send_json(200, {"status": "ignored", "reason": "disabled_or_paused"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            self._send_json(400, {"error": "invalid_content_length"})
+            return
+        if length <= 0 or length > MAX_CLIP_BODY_BYTES:
+            self._send_json(413, {"error": "payload_too_large"})
+            return
+        try:
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+        except Exception:
+            self._send_json(400, {"error": "invalid_json"})
+            return
+
+        sender_fp = str(body.get("sender_fp") or "").lower()
+        sig = str(body.get("sig") or "").lower()
+        text = body.get("text")
+        ts = body.get("ts")
+
+        if not isinstance(text, str) or not isinstance(ts, int):
+            self._send_json(400, {"error": "invalid_fields"})
+            return
+        if len(text.encode("utf-8")) > MAX_CLIP_TEXT_BYTES:
+            self._send_json(413, {"error": "text_too_large"})
+            return
+        if abs(int(time.time()) - ts) > 30:
+            self._send_json(403, {"error": "timestamp_out_of_range"})
+            return
+
+        auth_fps = lib.authorized_fingerprints()
+        local_fp = lib.get_fingerprint()
+        if not local_fp or sender_fp not in auth_fps:
+            self._send_json(403, {"error": "unauthorized_peer"})
+            return
+
+        text_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        expected = lib.clipboard_hmac(local_fp, sender_fp, ts, text_hash)
+        if not hmac.compare_digest(sig, expected):
+            self._send_json(403, {"error": "invalid_signature"})
+            return
+
+        set_local_clipboard(text)
+        self._send_json(200, {"status": "ok", "bytes": len(text.encode("utf-8"))})
+
+    def do_POST(self) -> None:
+        if self.path == "/clipboard":
+            self._handle_clipboard()
+            return
+        if self.path != "/pair-request":
+            self._send_json(404, {"error": "not_found"})
+            return
+
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            self._send_json(400, {"error": "invalid_content_length"})
+            return
+        if length <= 0 or length > MAX_PAIR_BODY_BYTES:
+            self._send_json(413, {"error": "payload_too_large"})
+            return
+
+        try:
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+        except Exception:
+            self._send_json(400, {"error": "invalid_json"})
+            return
+
+        req_host = lib.sanitize_label(str(body.get("hostname", "")))
+        req_fp = str(body.get("fingerprint", "")).strip().lower()
+        req_edge = str(body.get("requester_edge", "right")).strip().lower()
+        req_ips = [str(ip).strip() for ip in (body.get("ips") or []) if lib.valid_ip(str(ip).strip())]
+        req_ts_ip = str(body.get("tailscale_ip") or "").strip()
+        if lib.valid_ip(req_ts_ip) and req_ts_ip not in req_ips:
+            req_ips.append(req_ts_ip)
+        remote_ip = self.client_address[0]
+        if lib.valid_ip(remote_ip) and remote_ip not in req_ips:
+            req_ips.insert(0, remote_ip)
+
+        if not lib.valid_fingerprint(req_fp):
+            self._send_json(400, {"error": "invalid_fingerprint"})
+            return
+        if req_edge not in lib.VALID_EDGES:
+            self._send_json(400, {"error": "invalid_edge"})
+            return
+
+        local_fp = lib.get_fingerprint()
+        if not local_fp:
+            self._send_json(503, {"error": "local_lan_mouse_cert_missing"})
+            return
+
+        local_edge = lib.OPPOSITE_EDGE[req_edge]
+        code = lib.pairing_code(local_fp, req_fp)
+        cfg = lib.load_config()
+
+        if cfg["mode"] == "tailscale-only":
+            req_ips = [ip for ip in req_ips if ip.startswith("100.")]
+            if not req_ips:
+                self._send_json(403, {"error": "tailscale_only_mode"})
+                return
+
+        if not PAIR_LOCK.acquire(blocking=False):
+            self._send_json(409, {"error": "pair_request_in_progress"})
+            return
+
+        try:
+            write_pending({
+                "hostname": req_host,
+                "remote_ip": remote_ip,
+                "fingerprint": req_fp,
+                "code": code,
+                "edge": local_edge,
+                "timestamp": int(time.time()),
+            })
+            accepted = prompt_user_accept(req_host, code, local_edge, remote_ip)
+            if not accepted:
+                self._send_json(200, {"accepted": False, "reason": "declined", "code": code})
+                return
+
+            lib.upsert_lan_mouse_client(
+                hostname=req_host,
+                edge=local_edge,
+                ips=req_ips,
+                fingerprint=req_fp,
+                port=cfg["kvm_port"],
+                activate=not cfg["paused"],
+            )
+            info = lib.local_node_info()
+            notify("OmaLeap", f"Linked with {req_host} on {local_edge} edge")
+            self._send_json(200, {
+                "accepted": True,
+                "code": code,
+                "hostname": info["hostname"],
+                "fingerprint": info["fingerprint"],
+                "lan_ip": info["lan_ip"],
+                "tailscale_ip": info["tailscale_ip"],
+                "edge": local_edge,
+                "mode": info["mode"],
+            })
+        except Exception as exc:
+            self._send_json(500, {"accepted": False, "error": str(exc)})
+        finally:
+            write_pending(None)
+            PAIR_LOCK.release()
+
+
+def run_udp_responder(port: int, stop_event: threading.Event) -> None:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    except OSError:
+        pass
+    sock.bind(("", port))
+    try:
+        mreq = struct.pack("4s4s", socket.inet_aton(lib.MCAST_GRP), socket.inet_aton("0.0.0.0"))
+        sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+    except OSError as exc:
+        sys.stderr.write(f"[omaleapd] multicast join warning: {exc}\n")
+    sock.settimeout(1.0)
+
+    while not stop_event.is_set():
+        try:
+            data, addr = sock.recvfrom(1024)
+        except socket.timeout:
+            continue
+        except OSError:
+            break
+        try:
+            msg = json.loads(data.decode("utf-8"))
+        except Exception:
+            continue
+        if msg.get("type") == "discover":
+            reply = lib.local_node_info()
+            reply["type"] = "announce"
+            try:
+                sock.sendto(json.dumps(reply).encode("utf-8"), addr)
+            except OSError:
+                pass
+    sock.close()
+
+
+def main() -> int:
+    cfg = lib.load_config()
+    port = cfg["pair_port"]
+    mode = cfg["mode"]
+    bind_addr = "0.0.0.0"
+
+    if mode == "tailscale-only":
+        ts = lib.get_tailscale_info()
+        if ts["ip"]:
+            bind_addr = ts["ip"]
+        else:
+            sys.stderr.write("[omaleapd] tailscale-only mode requested, but no tailscale IP found; binding 127.0.0.1\n")
+            bind_addr = "127.0.0.1"
+
+    stop_event = threading.Event()
+    udp_thread = None
+    if mode == "lan":
+        udp_thread = threading.Thread(target=run_udp_responder, args=(port, stop_event), daemon=True)
+        udp_thread.start()
+
+    clip_thread = threading.Thread(target=run_clipboard_watcher, args=(stop_event,), daemon=True)
+    clip_thread.start()
+
+    http.server.ThreadingHTTPServer.allow_reuse_address = True
+    server = http.server.ThreadingHTTPServer((bind_addr, port), PairHandler)
+
+    def handle_sig(_signum, _frame) -> None:
+        stop_event.set()
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, handle_sig)
+    signal.signal(signal.SIGINT, handle_sig)
+
+    sys.stderr.write(f"[omaleapd] listening on {bind_addr}:{port} (mode={mode}, clipboard={cfg.get('clipboard', True)})\n")
+    sys.stderr.flush()
+    try:
+        server.serve_forever()
+    finally:
+        stop_event.set()
+        write_pending(None)
+        server.server_close()
+        if udp_thread:
+            udp_thread.join(timeout=2)
+        clip_thread.join(timeout=2)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

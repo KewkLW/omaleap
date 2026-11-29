@@ -1,0 +1,13 @@
+[Unit]
+Description=OmaLeap Discovery, Pairing & Clipboard Daemon
+After=graphical-session.target lan-mouse.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/omaleapd
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

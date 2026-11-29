@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "kewk.omaleap",
+  "name": "OmaLeap",
+  "version": "0.1.0",
+  "author": "KewkLW",
+  "description": "Share mouse, keyboard, and clipboard across Omarchy machines by moving past your monitor edge",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "OmaLeap",
+    "description": "Share mouse, keyboard, and clipboard across Omarchy machines",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

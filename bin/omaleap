@@ -1,0 +1,600 @@
+#!/usr/bin/env python3
+"""omaleap: AI-first & human-friendly CLI for OmaLeap (Wayland software KVM)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import omaleap_lib as lib  # noqa: E402
+
+
+def http_get_json(url: str, timeout: float = 0.6) -> dict[str, Any] | None:
+    try:
+        req = urllib.request.Request(url, method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read(8192)
+            return json.loads(raw.decode("utf-8"))
+    except Exception:
+        return None
+
+
+def http_post_json(url: str, payload: dict[str, Any], timeout: float = 70.0) -> tuple[int, dict[str, Any]]:
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read(8192)
+            return resp.status, json.loads(raw.decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        try:
+            body = json.loads(exc.read(4096).decode("utf-8"))
+        except Exception:
+            body = {"error": str(exc)}
+        return exc.code, body
+    except Exception as exc:
+        return 0, {"error": str(exc)}
+
+
+def discover_peers(timeout: float = 1.2) -> list[dict[str, Any]]:
+    cfg = lib.load_config()
+    port = cfg["pair_port"]
+    local_fp = lib.get_fingerprint()
+    local_lan = lib.get_lan_ip()
+    ts = lib.get_tailscale_info()
+    found: dict[str, dict[str, Any]] = {}
+
+    # 1. LAN UDP multicast + broadcast probe (when not tailscale-only)
+    if cfg["mode"] == "lan":
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        sock.settimeout(0.25)
+        probe = json.dumps({"type": "discover"}).encode("utf-8")
+        for target in ((lib.MCAST_GRP, port), ("255.255.255.255", port)):
+            try:
+                sock.sendto(probe, target)
+            except OSError:
+                pass
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                raw, addr = sock.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                msg = json.loads(raw.decode("utf-8"))
+            except Exception:
+                continue
+            if msg.get("type") != "announce":
+                continue
+            fp = str(msg.get("fingerprint") or "").lower()
+            if local_fp and fp == local_fp:
+                continue
+            if addr[0] == local_lan or addr[0] == ts.get("ip"):
+                continue
+            key = fp or addr[0]
+            found[key] = {
+                "hostname": lib.sanitize_label(str(msg.get("hostname") or addr[0])),
+                "lan_ip": addr[0] if not addr[0].startswith("100.") else msg.get("lan_ip"),
+                "tailscale_ip": msg.get("tailscale_ip"),
+                "fingerprint": fp or None,
+                "pair_port": int(msg.get("pair_port") or port),
+                "has_plugin": True,
+                "via": "lan",
+                "os": lib.sanitize_label(str(msg.get("os") or "omarchy")),
+            }
+        sock.close()
+
+    # 2. Tailscale peers (probe :4243/info so we know which ones have the plugin vs. don't)
+    if ts["connected"]:
+        for peer in ts["peers"]:
+            p_ip = peer["tailscale_ip"]
+            # Skip non-Linux devices like iPhones for KVM discovery unless they answer :4243
+            info = http_get_json(f"http://{p_ip}:{port}/info", timeout=0.35)
+            if info:
+                fp = str(info.get("fingerprint") or "").lower()
+                if local_fp and fp == local_fp:
+                    continue
+                key = fp or p_ip
+                if key in found:
+                    found[key]["tailscale_ip"] = p_ip
+                    found[key]["via"] = "lan+tailscale"
+                else:
+                    found[key] = {
+                        "hostname": lib.sanitize_label(str(info.get("hostname") or peer["hostname"])),
+                        "lan_ip": info.get("lan_ip"),
+                        "tailscale_ip": p_ip,
+                        "fingerprint": fp or None,
+                        "pair_port": int(info.get("pair_port") or port),
+                        "has_plugin": True,
+                        "via": "tailscale",
+                        "os": lib.sanitize_label(str(info.get("os") or peer["os"] or "linux")),
+                    }
+            elif (peer.get("os") or "").lower() == "linux":
+                key = f"ts:{p_ip}"
+                if not any(v.get("tailscale_ip") == p_ip for v in found.values()):
+                    found[key] = {
+                        "hostname": peer["hostname"],
+                        "lan_ip": None,
+                        "tailscale_ip": p_ip,
+                        "fingerprint": None,
+                        "pair_port": port,
+                        "has_plugin": False,
+                        "via": "tailscale",
+                        "os": "linux",
+                    }
+
+    # Mark already-linked peers
+    linked = lib.lan_mouse_clients()
+    linked_ips = {ip for c in linked for ip in c["ips"]}
+    linked_hosts = {c["hostname"].lower() for c in linked}
+    results = []
+    for item in found.values():
+        ips = [ip for ip in (item.get("lan_ip"), item.get("tailscale_ip")) if ip]
+        item["linked"] = bool(
+            item["hostname"].lower() in linked_hosts or any(ip in linked_ips for ip in ips)
+        )
+        results.append(item)
+
+    results.sort(key=lambda x: (not x["has_plugin"], x["hostname"].lower()))
+    return results
+
+
+def build_status() -> dict[str, Any]:
+    cfg = lib.load_config()
+    ts = lib.get_tailscale_info()
+    clients = lib.lan_mouse_clients()
+    pending = None
+    if lib.PENDING_PATH.exists():
+        try:
+            pending = json.loads(lib.PENDING_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            pending = None
+
+    active_count = sum(1 for c in clients if c["active"])
+    paused = cfg["paused"] or (len(clients) > 0 and active_count == 0)
+
+    return {
+        "version": lib.VERSION,
+        "hostname": lib.get_hostname(),
+        "lan_ip": lib.get_lan_ip(),
+        "fingerprint": lib.get_fingerprint(),
+        "mode": cfg["mode"],
+        "paused": paused,
+        "clipboard": cfg.get("clipboard", True),
+        "services": {
+            "lan_mouse": lib.service_active("lan-mouse.service"),
+            "omaleapd": lib.service_active("omaleapd.service"),
+        },
+        "setup_complete": bool(shutil.which("lan-mouse")) and lib.service_active("lan-mouse.service") and lib.service_active("omaleapd.service"),
+        "tailscale": {
+            "installed": ts["installed"],
+            "connected": ts["connected"],
+            "ip": ts["ip"],
+        },
+        "clients": clients,
+        "linked_count": len(clients),
+        "active_count": active_count,
+        "pending_request": pending,
+    }
+
+
+def resolve_client(identifier: str) -> dict[str, Any] | None:
+    clients = lib.lan_mouse_clients()
+    for c in clients:
+        if str(c["id"]) == identifier or c["hostname"].lower() == identifier.lower():
+            return c
+    return None
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    st = build_status()
+    if args.json:
+        print(json.dumps(st, indent=2))
+        return 0
+    print(f"OmaLeap v{st['version']} — {st['hostname']}")
+    print(f"  Mode:       {st['mode']}")
+    print(f"  State:      {'paused' if st['paused'] else 'active'}")
+    print(f"  Clipboard:  {'on' if st['clipboard'] else 'off'}")
+    print(f"  Services:   lan-mouse={'up' if st['services']['lan_mouse'] else 'down'}, omaleapd={'up' if st['services']['omaleapd'] else 'down'}")
+    ts = st["tailscale"]
+    print(f"  Tailscale:  installed={ts['installed']}, connected={ts['connected']}, ip={ts['ip'] or '-'}")
+    if st["clients"]:
+        print("  Linked machines:")
+        for c in st["clients"]:
+            print(f"    [{c['id']}] {c['hostname']} ({c['edge']}) active={c['active']} ips={', '.join(c['ips'])}")
+    else:
+        print("  Linked machines: none")
+    return 0
+
+
+def cmd_discover(args: argparse.Namespace) -> int:
+    peers = discover_peers(timeout=args.timeout)
+    if args.json:
+        print(json.dumps({"peers": peers}, indent=2))
+        return 0
+    if not peers:
+        print("No machines discovered.")
+        return 0
+    for p in peers:
+        status = "linked" if p["linked"] else ("ready" if p["has_plugin"] else "needs plugin")
+        ip = p["lan_ip"] or p["tailscale_ip"] or "-"
+        print(f"  {p['hostname']:<20} {ip:<16} [{status}] ({p['via']})")
+    return 0
+
+
+def cmd_pair(args: argparse.Namespace) -> int:
+    cfg = lib.load_config()
+    port = cfg["pair_port"]
+    edge = args.edge
+    target = args.target.strip()
+    local_fp = lib.get_fingerprint()
+    if not local_fp:
+        res = {"status": "error", "message": "Local lan-mouse certificate missing; start lan-mouse.service first."}
+        print(json.dumps(res, indent=2) if args.json else res["message"])
+        return 1
+
+    # Resolve target via discovery or direct IP/DNS
+    target_ip = target if lib.valid_ip(target) else None
+    if not target_ip:
+        peers = discover_peers(timeout=1.0)
+        for p in peers:
+            if p["hostname"].lower() == target.lower():
+                target_ip = p["tailscale_ip"] if cfg["mode"] == "tailscale-only" else (p["lan_ip"] or p["tailscale_ip"])
+                break
+    if not target_ip:
+        try:
+            target_ip = socket.gethostbyname(target)
+        except OSError:
+            res = {"status": "unreachable", "target": target, "message": f"Could not resolve {target}."}
+            print(json.dumps(res, indent=2) if args.json else res["message"])
+            return 1
+
+    # Probe target for omaleapd
+    info = http_get_json(f"http://{target_ip}:{port}/info", timeout=1.5)
+    if not info:
+        res = {
+            "status": "plugin_missing",
+            "target": target,
+            "target_ip": target_ip,
+            "message": f"{target} ({target_ip}) doesn't have OmaLeap installed (or port {port} is blocked).",
+            "next_step": "Install OmaLeap on that machine, then retry pairing.",
+        }
+        print(json.dumps(res, indent=2) if args.json else res["message"])
+        return 2
+
+    target_fp = str(info.get("fingerprint") or "").lower()
+    code = lib.pairing_code(local_fp, target_fp) if lib.valid_fingerprint(target_fp) else "------"
+    if not args.json:
+        print(f"Sending link request to {info.get('hostname', target)} ({target_ip}) — verification code: {code}")
+        print("Waiting for acceptance on the other machine...")
+
+    local_info = lib.local_node_info()
+    local_ips = [ip for ip in (local_info["lan_ip"], local_info["tailscale_ip"]) if ip]
+    if cfg["mode"] == "tailscale-only":
+        local_ips = [ip for ip in local_ips if ip.startswith("100.")]
+
+    status_code, resp = http_post_json(
+        f"http://{target_ip}:{port}/pair-request",
+        {
+            "hostname": local_info["hostname"],
+            "ips": local_ips,
+            "tailscale_ip": local_info["tailscale_ip"],
+            "fingerprint": local_fp,
+            "requester_edge": edge,
+            "kvm_port": cfg["kvm_port"],
+        },
+        timeout=70.0,
+    )
+
+    if status_code != 200 or not resp.get("accepted"):
+        res = {
+            "status": "declined" if resp.get("reason") == "declined" else "failed",
+            "target": info.get("hostname", target),
+            "code": code,
+            "detail": resp,
+        }
+        print(json.dumps(res, indent=2) if args.json else f"Link request not accepted: {resp.get('reason') or resp.get('error')}")
+        return 1
+
+    remote_ips = [ip for ip in (resp.get("lan_ip"), resp.get("tailscale_ip"), target_ip) if ip and lib.valid_ip(ip)]
+    if cfg["mode"] == "tailscale-only":
+        remote_ips = [ip for ip in remote_ips if ip.startswith("100.")]
+
+    client = lib.upsert_lan_mouse_client(
+        hostname=str(resp.get("hostname") or target),
+        edge=edge,
+        ips=remote_ips,
+        fingerprint=str(resp.get("fingerprint") or target_fp),
+        port=cfg["kvm_port"],
+        activate=not cfg["paused"],
+    )
+
+    ts = lib.get_tailscale_info()
+    if ts["installed"] and ts["connected"] and cfg["mode"] != "tailscale-only":
+        sec_prompt = "tailscale_restrict"
+        sec_msg = "Tailscale is installed. Would you like to restrict this link to your tailnet only? Run: omaleap mode tailscale-only"
+    elif not ts["installed"]:
+        sec_prompt = "tailscale_install"
+        sec_msg = "Would you like to make this more secure with Tailscale? Run: omaleap setup-tailscale"
+    else:
+        sec_prompt = "none"
+        sec_msg = None
+
+    res = {
+        "status": "linked",
+        "code": code,
+        "client": client,
+        "tailscale": {"installed": ts["installed"], "connected": ts["connected"]},
+        "security_prompt": sec_prompt,
+        "security_message": sec_msg,
+    }
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(f"Linked with {client['hostname']} on {client['edge']} edge!")
+        if sec_msg:
+            print(f"\nTip: {sec_msg}")
+    return 0
+
+
+def cmd_unpair(args: argparse.Namespace) -> int:
+    c = resolve_client(args.target)
+    if not c:
+        res = {"status": "not_found", "target": args.target}
+        print(json.dumps(res, indent=2) if args.json else f"Client not found: {args.target}")
+        return 1
+    subprocess.run(["lan-mouse", "cli", "remove-client", str(c["id"])], check=True, timeout=5)
+    subprocess.run(["lan-mouse", "cli", "save-config"], check=True, timeout=5)
+    res = {"status": "unpaired", "client": c}
+    print(json.dumps(res, indent=2) if args.json else f"Unpaired {c['hostname']} (id {c['id']}).")
+    return 0
+
+
+def cmd_edge(args: argparse.Namespace) -> int:
+    c = resolve_client(args.target)
+    if not c:
+        res = {"status": "not_found", "target": args.target}
+        print(json.dumps(res, indent=2) if args.json else f"Client not found: {args.target}")
+        return 1
+    subprocess.run(["lan-mouse", "cli", "set-position", str(c["id"]), args.edge], check=True, timeout=5)
+    subprocess.run(["lan-mouse", "cli", "save-config"], check=True, timeout=5)
+    res = {"status": "updated", "id": c["id"], "hostname": c["hostname"], "edge": args.edge}
+    print(json.dumps(res, indent=2) if args.json else f"Moved {c['hostname']} to {args.edge} edge.")
+    return 0
+
+
+def set_paused(paused: bool, as_json: bool) -> int:
+    cfg = lib.load_config()
+    cfg["paused"] = paused
+    lib.save_config(cfg)
+    clients = lib.lan_mouse_clients()
+    verb = "deactivate" if paused else "activate"
+    for c in clients:
+        subprocess.run(["lan-mouse", "cli", verb, str(c["id"])], check=False, timeout=5)
+    res = {"status": "paused" if paused else "active", "paused": paused, "clients_affected": len(clients)}
+    print(json.dumps(res, indent=2) if as_json else f"OmaLeap is now {'paused' if paused else 'active'}.")
+    return 0
+
+
+def cmd_pause(args: argparse.Namespace) -> int:
+    return set_paused(True, args.json)
+
+
+def cmd_resume(args: argparse.Namespace) -> int:
+    return set_paused(False, args.json)
+
+
+def cmd_toggle(args: argparse.Namespace) -> int:
+    st = build_status()
+    return set_paused(not st["paused"], args.json)
+
+
+def cmd_mode(args: argparse.Namespace) -> int:
+    mode = args.mode
+    if mode == "tailscale-only":
+        ts = lib.get_tailscale_info()
+        if not ts["installed"] or not ts["connected"]:
+            res = {
+                "status": "tailscale_required",
+                "installed": ts["installed"],
+                "connected": ts["connected"],
+                "message": "Tailscale must be installed and connected for tailscale-only mode. Run: omaleap setup-tailscale",
+            }
+            print(json.dumps(res, indent=2) if args.json else res["message"])
+            return 1
+
+    cfg = lib.load_config()
+    cfg["mode"] = mode
+    lib.save_config(cfg)
+
+    # Filter client IPs when entering tailscale-only mode
+    if mode == "tailscale-only":
+        for c in lib.lan_mouse_clients():
+            ts_ips = [ip for ip in c["ips"] if ip.startswith("100.")]
+            if ts_ips:
+                subprocess.run(["lan-mouse", "cli", "set-ips", str(c["id"]), *ts_ips], check=False, timeout=5)
+        subprocess.run(["lan-mouse", "cli", "save-config"], check=False, timeout=5)
+
+    subprocess.run(["systemctl", "--user", "restart", "omaleapd.service"], check=False, timeout=5)
+    res = {"status": "ok", "mode": mode}
+    print(json.dumps(res, indent=2) if args.json else f"Mode set to {mode} (omaleapd restarted).")
+    return 0
+
+
+def cmd_setup_tailscale(args: argparse.Namespace) -> int:
+    ts = lib.get_tailscale_info()
+    if not ts["installed"]:
+        if not args.yes:
+            ans = input("Tailscale is not installed. Download and install Tailscale via pacman? [y/N] ").strip().lower()
+            if ans not in ("y", "yes"):
+                print("Cancelled.")
+                return 0
+        subprocess.run(["sudo", "pacman", "-S", "--noconfirm", "--needed", "tailscale"], check=True)
+        subprocess.run(["sudo", "systemctl", "enable", "--now", "tailscaled.service"], check=True)
+
+    ts = lib.get_tailscale_info()
+    if not ts["connected"]:
+        print("Starting Tailscale account setup (follow the login URL below)...")
+        subprocess.run(["sudo", "tailscale", "up"], check=True)
+
+    if args.tailscale_only:
+        return cmd_mode(argparse.Namespace(mode="tailscale-only", json=args.json))
+    print("Tailscale is ready! Switch to tailnet-only mode anytime with: omaleap mode tailscale-only")
+    return 0
+
+
+def cmd_clipboard(args: argparse.Namespace) -> int:
+    enabled = args.state == "on"
+    cfg = lib.load_config()
+    cfg["clipboard"] = enabled
+    lib.save_config(cfg)
+    res = {"status": "ok", "clipboard": enabled}
+    print(json.dumps(res, indent=2) if args.json else f"Clipboard sync {'enabled' if enabled else 'disabled'}.")
+    return 0
+
+
+def cmd_setup(args: argparse.Namespace) -> int:
+    root = Path(__file__).resolve().parent.parent
+    if not shutil.which("lan-mouse"):
+        if not args.yes:
+            ans = input("OmaLeap needs lan-mouse (Arch extra repo). Install with pacman? [Y/n] ").strip().lower()
+            if ans in ("n", "no"):
+                print("Cancelled.")
+                return 0
+        subprocess.run(["sudo", "pacman", "-S", "--noconfirm", "--needed", "lan-mouse"], check=True)
+
+    local_bin = Path.home() / ".local" / "bin"
+    user_systemd = Path.home() / ".config" / "systemd" / "user"
+    local_bin.mkdir(parents=True, exist_ok=True)
+    user_systemd.mkdir(parents=True, exist_ok=True)
+
+    for script in ("omaleap", "omaleapd", "omaleap-unpark"):
+        dst = local_bin / script
+        shutil.copy2(root / "bin" / script, dst)
+        dst.chmod(0o755)
+    shutil.copy2(root / "bin" / "omaleap_lib.py", local_bin / "omaleap_lib.py")
+
+    for unit in ("lan-mouse.service", "omaleapd.service"):
+        shutil.copy2(root / "systemd" / unit, user_systemd / unit)
+
+    if shutil.which("ufw"):
+        try:
+            ufw_out = subprocess.check_output(["sudo", "ufw", "status"], text=True, stderr=subprocess.DEVNULL)
+            if "Status: active" in ufw_out:
+                if args.yes or input("Open UFW ports 4242/udp and 4243/tcp+udp on LAN & Tailscale? [Y/n] ").strip().lower() not in ("n", "no"):
+                    rules = [
+                        ["sudo", "ufw", "allow", "from", "192.168.0.0/16", "to", "any", "port", "4242", "proto", "udp", "comment", "omaleap"],
+                        ["sudo", "ufw", "allow", "from", "10.0.0.0/8", "to", "any", "port", "4242", "proto", "udp", "comment", "omaleap"],
+                        ["sudo", "ufw", "allow", "from", "192.168.0.0/16", "to", "any", "port", "4243", "proto", "tcp", "comment", "omaleap-pair"],
+                        ["sudo", "ufw", "allow", "from", "192.168.0.0/16", "to", "any", "port", "4243", "proto", "udp", "comment", "omaleap-discover"],
+                        ["sudo", "ufw", "allow", "in", "on", "tailscale0", "to", "any", "port", "4242", "proto", "udp", "comment", "omaleap"],
+                        ["sudo", "ufw", "allow", "in", "on", "tailscale0", "to", "any", "port", "4243", "proto", "tcp", "comment", "omaleap-pair"],
+                    ]
+                    for r in rules:
+                        subprocess.run(r, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            pass
+
+    subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+    subprocess.run(["systemctl", "--user", "enable", "--now", "lan-mouse.service", "omaleapd.service"], check=True)
+    print("\nOmaLeap is set up and running! Click the OmaLeap icon in your bar to link machines.")
+    return 0
+
+
+def cmd_restart(args: argparse.Namespace) -> int:
+    subprocess.run(["systemctl", "--user", "restart", "lan-mouse.service", "omaleapd.service"], check=True, timeout=10)
+    res = {"status": "restarted"}
+    print(json.dumps(res, indent=2) if args.json else "Restarted lan-mouse and omaleapd.")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="omaleap", description="OmaLeap — Wayland software KVM CLI")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_status = sub.add_parser("status", help="Show link status, services, and clients")
+    p_status.add_argument("--json", action="store_true")
+    p_status.set_defaults(func=cmd_status)
+
+    p_disc = sub.add_parser("discover", help="Discover nearby Omarchy machines on LAN and Tailscale")
+    p_disc.add_argument("--timeout", type=float, default=1.2)
+    p_disc.add_argument("--json", action="store_true")
+    p_disc.set_defaults(func=cmd_discover)
+
+    p_pair = sub.add_parser("pair", help="Send a link request to another machine")
+    p_pair.add_argument("target", help="Hostname or IP address")
+    p_pair.add_argument("--edge", choices=lib.VALID_EDGES, default="right")
+    p_pair.add_argument("--json", action="store_true")
+    p_pair.set_defaults(func=cmd_pair)
+
+    p_unpair = sub.add_parser("unpair", help="Remove a linked machine")
+    p_unpair.add_argument("target", help="Client ID or hostname")
+    p_unpair.add_argument("--json", action="store_true")
+    p_unpair.set_defaults(func=cmd_unpair)
+
+    p_edge = sub.add_parser("edge", help="Change which monitor edge a linked machine sits on")
+    p_edge.add_argument("target", help="Client ID or hostname")
+    p_edge.add_argument("edge", choices=lib.VALID_EDGES)
+    p_edge.add_argument("--json", action="store_true")
+    p_edge.set_defaults(func=cmd_edge)
+
+    p_pause = sub.add_parser("pause", help="Temporarily pause edge handoff (e.g. while gaming)")
+    p_pause.add_argument("--json", action="store_true")
+    p_pause.set_defaults(func=cmd_pause)
+
+    p_resume = sub.add_parser("resume", help="Resume edge handoff")
+    p_resume.add_argument("--json", action="store_true")
+    p_resume.set_defaults(func=cmd_resume)
+
+    p_toggle = sub.add_parser("toggle", help="Toggle pause/resume")
+    p_toggle.add_argument("--json", action="store_true")
+    p_toggle.set_defaults(func=cmd_toggle)
+
+    p_mode = sub.add_parser("mode", help="Set network security mode (lan or tailscale-only)")
+    p_mode.add_argument("mode", choices=("lan", "tailscale-only"))
+    p_mode.add_argument("--json", action="store_true")
+    p_mode.set_defaults(func=cmd_mode)
+
+    p_ts = sub.add_parser("setup-tailscale", help="Install Tailscale and walk through account login")
+    p_ts.add_argument("--yes", action="store_true", help="Skip install confirmation prompt")
+    p_ts.add_argument("--tailscale-only", action="store_true", help="Switch to tailscale-only mode after setup")
+    p_ts.add_argument("--json", action="store_true")
+    p_ts.set_defaults(func=cmd_setup_tailscale)
+
+    p_clip = sub.add_parser("clipboard", help="Enable or disable two-way clipboard sync")
+    p_clip.add_argument("state", choices=("on", "off"))
+    p_clip.add_argument("--json", action="store_true")
+    p_clip.set_defaults(func=cmd_clipboard)
+
+    p_setup = sub.add_parser("setup", help="Install lan-mouse, firewall rules, CLI, and systemd user services")
+    p_setup.add_argument("--yes", action="store_true", help="Skip confirmation prompts")
+    p_setup.set_defaults(func=cmd_setup)
+
+    p_restart = sub.add_parser("restart", help="Restart lan-mouse and omaleapd services")
+    p_restart.add_argument("--json", action="store_true")
+    p_restart.set_defaults(func=cmd_restart)
+
+    args = parser.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
