@@ -225,6 +225,13 @@ def transfer_hmac(fp_a: str, fp_b: str, ts: int, kind: str, name: str, size: int
     return hmac.new(key, msg, hashlib.sha256).hexdigest()
 
 
+def open_url_hmac(fp_a: str, fp_b: str, ts: int, url: str) -> str:
+    key = "|".join(sorted([fp_a.lower(), fp_b.lower()])).encode("utf-8")
+    url_hash = hashlib.sha256(url.encode("utf-8")).hexdigest()
+    msg = f"url:{ts}:{url_hash}".encode("utf-8")
+    return hmac.new(key, msg, hashlib.sha256).hexdigest()
+
+
 def format_bytes(n: int) -> str:
     val = float(n)
     for unit in ("B", "KB", "MB", "GB"):

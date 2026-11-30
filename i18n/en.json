@@ -17,6 +17,7 @@
   "action.link": "Link",
   "action.linking": "Waiting...",
   "action.unpair": "Unlink",
+  "action.sendUrl": "Send URL",
   "action.restart": "Restart",
   "action.setup": "Set up OmaLeap...",
   "badge.needsPlugin": "Needs OmaLeap",

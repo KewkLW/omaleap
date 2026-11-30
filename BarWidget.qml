@@ -271,6 +271,11 @@ BarWidget {
           }
 
           Button {
+            text: strings.t("action.sendUrl")
+            onClicked: root.runAction(["open", "--to", String(modelData.hostname), "--notify", "--json"])
+          }
+
+          Button {
             text: root.plainSafe(modelData.edge)
             onClicked: root.runAction(["edge", String(modelData.id), root.nextEdge(modelData.edge), "--json"])
           }

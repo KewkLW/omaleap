@@ -638,6 +638,126 @@ def cmd_send(args: argparse.Namespace) -> int:
             tmp_tar.unlink(missing_ok=True)
 
 
+def read_clipboard_text() -> str:
+    if not shutil.which("wl-paste"):
+        return ""
+    try:
+        return subprocess.check_output(
+            ["wl-paste", "--no-newline", "--type", "text/plain"],
+            text=True,
+            timeout=1.5,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+    except Exception:
+        try:
+            return subprocess.check_output(
+                ["wl-paste", "--no-newline"],
+                text=True,
+                timeout=1.5,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+        except Exception:
+            return ""
+
+
+def cmd_open(args: argparse.Namespace) -> int:
+    cfg = lib.load_config()
+    port = cfg["pair_port"]
+    local_fp = lib.get_fingerprint()
+    if not local_fp:
+        msg = "Local lan-mouse certificate missing; start lan-mouse.service first."
+        if args.notify:
+            send_notify("OmaLeap", msg)
+        print(json.dumps({"status": "error", "message": msg}) if args.json else msg)
+        return 1
+
+    url = (args.url or "").strip()
+    from_clipboard = False
+    if not url:
+        from_clipboard = True
+        url = read_clipboard_text()
+
+    parsed = urllib.parse.urlparse(url) if url else None
+    if not url or not parsed or parsed.scheme.lower() not in ("http", "https") or not parsed.netloc or any(ord(ch) < 32 for ch in url):
+        msg = "Clipboard does not contain an http(s) URL." if from_clipboard else f"Invalid http(s) URL: {url}"
+        if args.notify:
+            send_notify("OmaLeap", msg)
+        print(json.dumps({"status": "error", "message": msg}) if args.json else msg)
+        return 1
+
+    clients = lib.lan_mouse_clients()
+    target_client = None
+    if args.to:
+        target_client = resolve_client(args.to)
+    elif len(clients) == 1:
+        target_client = clients[0]
+    elif len(clients) > 1:
+        msg = f"Multiple linked machines ({', '.join(c['hostname'] for c in clients)}); pass --to <host>."
+        if args.notify:
+            send_notify("OmaLeap", msg)
+        print(json.dumps({"status": "error", "message": msg}) if args.json else msg)
+        return 1
+
+    if not target_client:
+        msg = f"Linked machine not found: {args.to or '(none linked)'}"
+        if args.notify:
+            send_notify("OmaLeap", msg)
+        print(json.dumps({"status": "error", "message": msg}) if args.json else msg)
+        return 1
+
+    ips = target_client["ips"]
+    if cfg["mode"] == "tailscale-only":
+        ips = [ip for ip in ips if ip.startswith("100.")]
+    else:
+        ips = sorted(ips, key=lambda x: x.startswith("100."))
+
+    peer_ip = None
+    peer_fp = None
+    peer_host = target_client["hostname"]
+    for ip in ips:
+        info = http_get_json(f"http://{ip}:{port}/info", timeout=1.0)
+        if info and lib.valid_fingerprint(str(info.get("fingerprint") or "")):
+            peer_ip = ip
+            peer_fp = str(info["fingerprint"]).lower()
+            peer_host = lib.sanitize_label(str(info.get("hostname") or peer_host))
+            break
+
+    if not peer_ip or not peer_fp:
+        msg = f"{peer_host} is unreachable on port {port}."
+        if args.notify:
+            send_notify("OmaLeap", msg)
+        print(json.dumps({"status": "unreachable", "message": msg}) if args.json else msg)
+        return 1
+
+    ts = int(time.time())
+    sig = lib.open_url_hmac(local_fp, peer_fp, ts, url)
+    payload = {
+        "sender_fp": local_fp,
+        "sender_host": lib.get_hostname(),
+        "ts": ts,
+        "sig": sig,
+        "url": url,
+    }
+    status_code, body = http_post_json(f"http://{peer_ip}:{port}/open-url", payload, timeout=5.0)
+    if status_code != 200:
+        msg = f"Failed to open URL on {peer_host} ({status_code}): {body.get('error', body)}"
+        if args.notify:
+            send_notify("OmaLeap", msg)
+        print(json.dumps({"status": "error", "http_status": status_code, "detail": body}) if args.json else msg)
+        return 1
+
+    if args.notify:
+        send_notify("OmaLeap", f"Opened on {peer_host}: {parsed.netloc}")
+    res = {
+        "status": "opened",
+        "peer": peer_host,
+        "peer_ip": peer_ip,
+        "url": url,
+    }
+    print(json.dumps(res, indent=2) if args.json else f"Opened on {peer_host}: {url}")
+    return 0
+
+
 def cmd_setup(args: argparse.Namespace) -> int:
     root = Path(__file__).resolve().parent.parent
     if not shutil.which("lan-mouse"):
@@ -763,6 +883,13 @@ def main() -> int:
     p_send.add_argument("--notify", action="store_true", help="Show desktop notifications for transfer status")
     p_send.add_argument("--json", action="store_true")
     p_send.set_defaults(func=cmd_send)
+
+    p_open = sub.add_parser("open", help="Open a URL (or clipboard URL) in a linked Omarchy machine's browser")
+    p_open.add_argument("url", nargs="?", default="", help="http(s) URL to open (reads clipboard if omitted)")
+    p_open.add_argument("--to", default="", help="Target linked hostname or client ID (auto if only 1 linked)")
+    p_open.add_argument("--notify", action="store_true", help="Show desktop notification on send/error")
+    p_open.add_argument("--json", action="store_true")
+    p_open.set_defaults(func=cmd_open)
 
     p_setup = sub.add_parser("setup", help="Install lan-mouse, firewall rules, CLI, and systemd user services")
     p_setup.add_argument("--yes", action="store_true", help="Skip confirmation prompts")

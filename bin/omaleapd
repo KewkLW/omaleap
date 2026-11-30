@@ -28,6 +28,7 @@ import omaleap_lib as lib  # noqa: E402
 MAX_PAIR_BODY_BYTES = 4096
 MAX_CLIP_TEXT_BYTES = 256 * 1024
 MAX_CLIP_BODY_BYTES = 320 * 1024
+MAX_URL_BYTES = 4096
 MAX_TRANSFER_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB
 PAIR_LOCK = threading.Lock()
 
@@ -429,12 +430,77 @@ class PairHandler(http.server.BaseHTTPRequestHandler):
             tmp_path.unlink(missing_ok=True)
             self._send_json(500, {"error": str(exc)})
 
+    def _handle_open_url(self) -> None:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            self._send_json(400, {"error": "invalid_content_length"})
+            return
+        if length <= 0 or length > MAX_URL_BYTES * 2:
+            self._send_json(413, {"error": "payload_too_large"})
+            return
+        try:
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+        except Exception:
+            self._send_json(400, {"error": "invalid_json"})
+            return
+
+        sender_fp = str(body.get("sender_fp") or "").strip().lower()
+        sender_host = lib.sanitize_label(str(body.get("sender_host") or self.client_address[0]))
+        sig = str(body.get("sig") or "").strip().lower()
+        url = body.get("url")
+        ts = body.get("ts")
+
+        if not isinstance(url, str) or not isinstance(ts, int):
+            self._send_json(400, {"error": "invalid_fields"})
+            return
+        url = url.strip()
+        if not url or len(url.encode("utf-8")) > MAX_URL_BYTES or any(ord(ch) < 32 for ch in url):
+            self._send_json(400, {"error": "invalid_url"})
+            return
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+            self._send_json(400, {"error": "unsupported_url_scheme"})
+            return
+        if abs(int(time.time()) - ts) > 30:
+            self._send_json(403, {"error": "timestamp_out_of_range"})
+            return
+
+        auth_fps = lib.authorized_fingerprints()
+        local_fp = lib.get_fingerprint()
+        if not local_fp or sender_fp not in auth_fps:
+            self._send_json(403, {"error": "unauthorized_peer"})
+            return
+
+        expected = lib.open_url_hmac(local_fp, sender_fp, ts, url)
+        if not hmac.compare_digest(sig, expected):
+            self._send_json(403, {"error": "invalid_signature"})
+            return
+
+        opener = shutil.which("xdg-open")
+        if not opener:
+            self._send_json(500, {"error": "xdg_open_missing"})
+            return
+
+        subprocess.Popen(
+            [opener, url],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        host_label = parsed.netloc
+        notify("OmaLeap", f"Opened {host_label} from {sender_host}")
+        self._send_json(200, {"status": "ok", "url": url})
+
     def do_POST(self) -> None:
         if self.path == "/clipboard":
             self._handle_clipboard()
             return
         if self.path == "/receive":
             self._handle_receive()
+            return
+        if self.path == "/open-url":
+            self._handle_open_url()
             return
         if self.path != "/pair-request":
             self._send_json(404, {"error": "not_found"})
@@ -533,6 +599,97 @@ class PairHandler(http.server.BaseHTTPRequestHandler):
             PAIR_LOCK.release()
 
 
+def find_hypr_socket2() -> Path | None:
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if not runtime:
+        return None
+    hypr_dir = Path(runtime) / "hypr"
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+    if sig:
+        cand = hypr_dir / sig / ".socket2.sock"
+        if cand.exists():
+            return cand
+    if hypr_dir.is_dir():
+        cands = sorted(hypr_dir.glob("*/.socket2.sock"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if cands:
+            return cands[0]
+    return None
+
+
+def release_stuck_lan_mouse_capture(window_addr: str) -> None:
+    """Release any stuck lan-mouse layer-shell capture grab when the screensaver opens."""
+    try:
+        clients = [c for c in lib.lan_mouse_clients() if c["active"]]
+        for c in clients:
+            cid = str(c["id"])
+            subprocess.run(
+                ["lan-mouse", "cli", "deactivate", cid],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+            )
+            subprocess.run(
+                ["lan-mouse", "cli", "activate", cid],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+            )
+        if window_addr and all(ch in "0123456789abcdefABCDEF" for ch in window_addr):
+            subprocess.run(
+                ["hyprctl", "eval", f'hl.dispatch(hl.dsp.focus({{ window = "address:0x{window_addr}" }}))'],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+            )
+        if clients:
+            sys.stderr.write(f"[omaleapd] screensaver opened ({window_addr}): released lan-mouse capture grab\n")
+            sys.stderr.flush()
+    except Exception:
+        pass
+
+
+def run_screensaver_watcher(stop_event: threading.Event) -> None:
+    if not shutil.which("lan-mouse") or not shutil.which("hyprctl"):
+        return
+    while not stop_event.is_set():
+        sock_path = find_hypr_socket2()
+        if not sock_path:
+            stop_event.wait(5.0)
+            continue
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(2.0)
+        try:
+            sock.connect(str(sock_path))
+            buf = ""
+            while not stop_event.is_set():
+                try:
+                    chunk = sock.recv(4096)
+                except socket.timeout:
+                    continue
+                if not chunk:
+                    break
+                buf += chunk.decode("utf-8", errors="ignore")
+                while "\n" in buf:
+                    line, buf = buf.split("\n", 1)
+                    if line.startswith("openwindow>>") and ",org.omarchy.screensaver," in line:
+                        parts = line[len("openwindow>>"):].split(",", 3)
+                        addr = parts[0].strip() if parts else ""
+                        threading.Thread(
+                            target=release_stuck_lan_mouse_capture,
+                            args=(addr,),
+                            daemon=True,
+                        ).start()
+        except Exception:
+            pass
+        finally:
+            try:
+                sock.close()
+            except Exception:
+                pass
+        if not stop_event.is_set():
+            stop_event.wait(2.0)
+
+
 def run_udp_responder(port: int, stop_event: threading.Event) -> None:
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -592,6 +749,9 @@ def main() -> int:
     clip_thread = threading.Thread(target=run_clipboard_watcher, args=(stop_event,), daemon=True)
     clip_thread.start()
 
+    screensaver_thread = threading.Thread(target=run_screensaver_watcher, args=(stop_event,), daemon=True)
+    screensaver_thread.start()
+
     http.server.ThreadingHTTPServer.allow_reuse_address = True
     server = http.server.ThreadingHTTPServer((bind_addr, port), PairHandler)
 
@@ -613,6 +773,7 @@ def main() -> int:
         if udp_thread:
             udp_thread.join(timeout=2)
         clip_thread.join(timeout=2)
+        screensaver_thread.join(timeout=2)
     return 0
 
 
