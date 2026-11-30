@@ -4,13 +4,18 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
+import os
 import shutil
 import socket
 import subprocess
 import sys
+import tarfile
+import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -471,6 +476,168 @@ def cmd_clipboard(args: argparse.Namespace) -> int:
     return 0
 
 
+def send_notify(title: str, body: str) -> None:
+    if shutil.which("omarchy-notification-send"):
+        subprocess.Popen(["omarchy-notification-send", title, body], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    elif shutil.which("notify-send"):
+        subprocess.Popen(["notify-send", title, body], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def cmd_send(args: argparse.Namespace) -> int:
+    cfg = lib.load_config()
+    port = cfg["pair_port"]
+    local_fp = lib.get_fingerprint()
+    if not local_fp:
+        msg = "Local lan-mouse certificate missing; start lan-mouse.service first."
+        print(json.dumps({"status": "error", "message": msg}) if args.json else msg)
+        return 1
+
+    paths = [Path(p).expanduser().resolve() for p in args.paths]
+    missing = [str(p) for p in paths if not p.exists()]
+    if missing:
+        msg = f"Path not found: {', '.join(missing)}"
+        print(json.dumps({"status": "error", "message": msg}) if args.json else msg)
+        return 1
+
+    clients = lib.lan_mouse_clients()
+    target_client = None
+    if args.to:
+        target_client = resolve_client(args.to)
+    elif len(clients) == 1:
+        target_client = clients[0]
+    elif len(clients) > 1:
+        msg = f"Multiple linked machines ({', '.join(c['hostname'] for c in clients)}); pass --to <host>."
+        print(json.dumps({"status": "error", "message": msg}) if args.json else msg)
+        return 1
+
+    if not target_client:
+        msg = f"Linked machine not found: {args.to or '(none linked)'}"
+        print(json.dumps({"status": "error", "message": msg}) if args.json else msg)
+        return 1
+
+    ips = target_client["ips"]
+    if cfg["mode"] == "tailscale-only":
+        ips = [ip for ip in ips if ip.startswith("100.")]
+    else:
+        ips = sorted(ips, key=lambda x: x.startswith("100."))
+
+    peer_ip = None
+    peer_fp = None
+    peer_host = target_client["hostname"]
+    for ip in ips:
+        info = http_get_json(f"http://{ip}:{port}/info", timeout=1.0)
+        if info and lib.valid_fingerprint(str(info.get("fingerprint") or "")):
+            peer_ip = ip
+            peer_fp = str(info["fingerprint"]).lower()
+            peer_host = lib.sanitize_label(str(info.get("hostname") or peer_host))
+            break
+
+    if not peer_ip or not peer_fp:
+        msg = f"{peer_host} is unreachable on port {port}."
+        if args.notify:
+            send_notify("OmaLeap", msg)
+        print(json.dumps({"status": "unreachable", "message": msg}) if args.json else msg)
+        return 1
+
+    tmp_tar: Path | None = None
+    try:
+        if len(paths) == 1 and paths[0].is_file():
+            kind = "file"
+            send_name = paths[0].name
+            src_file = paths[0]
+        else:
+            kind = "tar"
+            if len(paths) == 1 and paths[0].is_dir():
+                send_name = paths[0].name
+            else:
+                send_name = f"OmaLeap-{time.strftime('%Y%m%d-%H%M%S')}"
+            tmp_fd, tmp_name = tempfile.mkstemp(prefix="omaleap-send-", suffix=".tar")
+            os.close(tmp_fd)
+            tmp_tar = Path(tmp_name)
+            with tarfile.open(tmp_tar, mode="w") as tf:
+                if len(paths) == 1 and paths[0].is_dir():
+                    base = paths[0]
+                    for item in sorted(base.rglob("*")):
+                        if item.is_symlink():
+                            continue
+                        tf.add(item, arcname=str(item.relative_to(base)), recursive=False)
+                else:
+                    for p in paths:
+                        if p.is_symlink():
+                            continue
+                        if p.is_file():
+                            tf.add(p, arcname=p.name, recursive=False)
+                        elif p.is_dir():
+                            tf.add(p, arcname=p.name, recursive=False)
+                            for item in sorted(p.rglob("*")):
+                                if item.is_symlink():
+                                    continue
+                                tf.add(item, arcname=str(Path(p.name) / item.relative_to(p)), recursive=False)
+            src_file = tmp_tar
+
+        size = src_file.stat().st_size
+        ts = int(time.time())
+        sig = lib.transfer_hmac(local_fp, peer_fp, ts, kind, send_name, size)
+
+        if args.notify:
+            send_notify("OmaLeap", f"Sending {send_name} ({lib.format_bytes(size)}) to {peer_host}...")
+
+        conn = http.client.HTTPConnection(peer_ip, port, timeout=300)
+        headers = {
+            "Content-Type": "application/octet-stream",
+            "Content-Length": str(size),
+            "X-OmaLeap-Sender-FP": local_fp,
+            "X-OmaLeap-Sender-Host": lib.get_hostname(),
+            "X-OmaLeap-TS": str(ts),
+            "X-OmaLeap-Kind": kind,
+            "X-OmaLeap-Name": urllib.parse.quote(send_name, safe=""),
+            "X-OmaLeap-Sig": sig,
+        }
+        conn.putrequest("POST", "/receive")
+        for k, v in headers.items():
+            conn.putheader(k, v)
+        conn.endheaders()
+
+        with open(src_file, "rb") as f:
+            while True:
+                chunk = f.read(65536)
+                if not chunk:
+                    break
+                conn.send(chunk)
+
+        resp = conn.getresponse()
+        raw = resp.read(8192).decode("utf-8", errors="replace")
+        conn.close()
+        try:
+            body = json.loads(raw)
+        except Exception:
+            body = {"raw": raw}
+
+        if resp.status != 200:
+            msg = f"Transfer to {peer_host} failed ({resp.status}): {body.get('error', raw)}"
+            if args.notify:
+                send_notify("OmaLeap", msg)
+            print(json.dumps({"status": "error", "http_status": resp.status, "detail": body}) if args.json else msg)
+            return 1
+
+        size_str = lib.format_bytes(size)
+        if args.notify:
+            send_notify("OmaLeap", f"Sent {send_name} ({size_str}) to {peer_host}")
+        res = {
+            "status": "sent",
+            "peer": peer_host,
+            "peer_ip": peer_ip,
+            "name": body.get("name", send_name),
+            "remote_path": body.get("path"),
+            "bytes": size,
+        }
+        print(json.dumps(res, indent=2) if args.json else f"Sent {send_name} ({size_str}) to {peer_host} -> {body.get('path')}")
+        return 0
+    finally:
+        if tmp_tar is not None:
+            tmp_tar.unlink(missing_ok=True)
+
+
 def cmd_setup(args: argparse.Namespace) -> int:
     root = Path(__file__).resolve().parent.parent
     if not shutil.which("lan-mouse"):
@@ -494,6 +661,12 @@ def cmd_setup(args: argparse.Namespace) -> int:
 
     for unit in ("lan-mouse.service", "omaleapd.service"):
         shutil.copy2(root / "systemd" / unit, user_systemd / unit)
+
+    nautilus_src = root / "nautilus" / "omaleap.py"
+    if nautilus_src.exists():
+        nautilus_dir = Path.home() / ".local" / "share" / "nautilus-python" / "extensions"
+        nautilus_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(nautilus_src, nautilus_dir / "omaleap.py")
 
     if shutil.which("ufw"):
         try:
@@ -583,6 +756,13 @@ def main() -> int:
     p_clip.add_argument("state", choices=("on", "off"))
     p_clip.add_argument("--json", action="store_true")
     p_clip.set_defaults(func=cmd_clipboard)
+
+    p_send = sub.add_parser("send", help="Send file(s) or folder(s) directly to a linked Omarchy machine")
+    p_send.add_argument("paths", nargs="+", help="File or folder path(s) to send")
+    p_send.add_argument("--to", default="", help="Target linked hostname or client ID (auto if only 1 linked)")
+    p_send.add_argument("--notify", action="store_true", help="Show desktop notifications for transfer status")
+    p_send.add_argument("--json", action="store_true")
+    p_send.set_defaults(func=cmd_send)
 
     p_setup = sub.add_parser("setup", help="Install lan-mouse, firewall rules, CLI, and systemd user services")
     p_setup.add_argument("--yes", action="store_true", help="Skip confirmation prompts")

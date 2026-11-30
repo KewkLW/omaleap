@@ -60,6 +60,7 @@ def load_config() -> dict[str, Any]:
         "mode": "lan",
         "paused": False,
         "clipboard": True,
+        "receive_dir": str(Path.home() / "Downloads"),
         "pair_port": PAIR_PORT,
         "kvm_port": KVM_PORT,
     }
@@ -74,6 +75,8 @@ def load_config() -> dict[str, Any]:
             cfg["paused"] = data["paused"]
         if isinstance(data.get("clipboard"), bool):
             cfg["clipboard"] = data["clipboard"]
+        if isinstance(data.get("receive_dir"), str) and data["receive_dir"].strip():
+            cfg["receive_dir"] = str(Path(data["receive_dir"]).expanduser())
         if isinstance(data.get("pair_port"), int):
             cfg["pair_port"] = data["pair_port"]
         if isinstance(data.get("kvm_port"), int):
@@ -90,12 +93,14 @@ def save_config(cfg: dict[str, Any]) -> None:
         mode = "lan"
     paused = "true" if cfg.get("paused") else "false"
     clipboard = "true" if cfg.get("clipboard", True) else "false"
+    receive_dir = str(cfg.get("receive_dir") or (Path.home() / "Downloads")).replace('"', "")
     pair_port = int(cfg.get("pair_port", PAIR_PORT))
     kvm_port = int(cfg.get("kvm_port", KVM_PORT))
     text = (
         f'mode = "{mode}"\n'
         f"paused = {paused}\n"
         f"clipboard = {clipboard}\n"
+        f'receive_dir = "{receive_dir}"\n'
         f"pair_port = {pair_port}\n"
         f"kvm_port = {kvm_port}\n"
     )
@@ -212,6 +217,35 @@ def clipboard_hmac(fp_a: str, fp_b: str, ts: int, text_sha256: str) -> str:
     key = "|".join(sorted([fp_a.lower(), fp_b.lower()])).encode("utf-8")
     msg = f"{ts}:{text_sha256}".encode("utf-8")
     return hmac.new(key, msg, hashlib.sha256).hexdigest()
+
+
+def transfer_hmac(fp_a: str, fp_b: str, ts: int, kind: str, name: str, size: int) -> str:
+    key = "|".join(sorted([fp_a.lower(), fp_b.lower()])).encode("utf-8")
+    msg = f"file:{ts}:{kind}:{name}:{size}".encode("utf-8")
+    return hmac.new(key, msg, hashlib.sha256).hexdigest()
+
+
+def format_bytes(n: int) -> str:
+    val = float(n)
+    for unit in ("B", "KB", "MB", "GB"):
+        if val < 1024 or unit == "GB":
+            return f"{val:.1f} {unit}" if unit != "B" else f"{int(val)} B"
+        val /= 1024
+    return f"{n} B"
+
+
+def unique_dest_path(directory: Path, name: str, is_dir: bool = False) -> Path:
+    candidate = directory / name
+    if not candidate.exists():
+        return candidate
+    stem = name if is_dir else Path(name).stem
+    suffix = "" if is_dir else Path(name).suffix
+    idx = 2
+    while True:
+        alt = directory / f"{stem} ({idx}){suffix}"
+        if not alt.exists():
+            return alt
+        idx += 1
 
 
 def lan_mouse_clients() -> list[dict[str, Any]]:
