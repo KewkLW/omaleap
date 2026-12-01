@@ -37,6 +37,28 @@ LAST_CLIP_HASH = ""
 LAST_CLIP_TS = 0.0
 PEER_FP_CACHE: dict[str, str] = {}
 
+NONCE_LOCK = threading.Lock()
+SEEN_NONCES: dict[tuple[str, str], float] = {}
+NONCE_TTL_SECONDS = 70.0
+MAX_SEEN_NONCES = 4096
+
+
+def record_and_check_replay(sender_fp: str, nonce: str) -> bool:
+    """Return True if (sender_fp, nonce) is fresh and record it; False on replay."""
+    now = time.monotonic()
+    key = (sender_fp, nonce)
+    with NONCE_LOCK:
+        expired = [k for k, exp in SEEN_NONCES.items() if exp <= now]
+        for k in expired:
+            del SEEN_NONCES[k]
+        if key in SEEN_NONCES:
+            return False
+        if len(SEEN_NONCES) >= MAX_SEEN_NONCES:
+            oldest = min(SEEN_NONCES, key=SEEN_NONCES.get)
+            del SEEN_NONCES[oldest]
+        SEEN_NONCES[key] = now + NONCE_TTL_SECONDS
+        return True
+
 
 def notify(title: str, body: str, open_path: str | None = None) -> None:
     if shutil.which("omarchy-notification-send"):
@@ -161,10 +183,15 @@ def push_clipboard_to_peers(text: str) -> None:
             peer_fp = resolve_peer_fp(ip, port)
             if not peer_fp or peer_fp not in auth_fps:
                 continue
-            sig = lib.clipboard_hmac(local_fp, peer_fp, ts, text_hash)
+            peer_secret = lib.get_peer_secret(peer_fp)
+            if not peer_secret:
+                continue
+            nonce = lib.generate_nonce()
+            sig = lib.clipboard_hmac(peer_secret, local_fp, peer_fp, ts, nonce, text_hash)
             payload = json.dumps({
                 "sender_fp": local_fp,
                 "ts": ts,
+                "nonce": nonce,
                 "sha256": text_hash,
                 "sig": sig,
                 "text": text,
@@ -297,10 +324,11 @@ class PairHandler(http.server.BaseHTTPRequestHandler):
 
         sender_fp = str(body.get("sender_fp") or "").lower()
         sig = str(body.get("sig") or "").lower()
+        nonce = str(body.get("nonce") or "").lower()
         text = body.get("text")
         ts = body.get("ts")
 
-        if not isinstance(text, str) or not isinstance(ts, int):
+        if not isinstance(text, str) or not isinstance(ts, int) or not lib.valid_nonce(nonce):
             self._send_json(400, {"error": "invalid_fields"})
             return
         if len(text.encode("utf-8")) > MAX_CLIP_TEXT_BYTES:
@@ -316,10 +344,18 @@ class PairHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(403, {"error": "unauthorized_peer"})
             return
 
+        peer_secret = lib.get_peer_secret(sender_fp)
+        if not peer_secret:
+            self._send_json(403, {"error": "peer_secret_missing_repair_required"})
+            return
+
         text_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
-        expected = lib.clipboard_hmac(local_fp, sender_fp, ts, text_hash)
+        expected = lib.clipboard_hmac(peer_secret, sender_fp, local_fp, ts, nonce, text_hash)
         if not hmac.compare_digest(sig, expected):
             self._send_json(403, {"error": "invalid_signature"})
+            return
+        if not record_and_check_replay(sender_fp, nonce):
+            self._send_json(403, {"error": "replay_detected"})
             return
 
         set_local_clipboard(text)
@@ -341,6 +377,8 @@ class PairHandler(http.server.BaseHTTPRequestHandler):
         kind = (self.headers.get("X-OmaLeap-Kind") or "").strip().lower()
         raw_name = urllib.parse.unquote(self.headers.get("X-OmaLeap-Name") or "")
         sig = (self.headers.get("X-OmaLeap-Sig") or "").strip().lower()
+        nonce = (self.headers.get("X-OmaLeap-Nonce") or "").strip().lower()
+        claimed_sha256 = (self.headers.get("X-OmaLeap-SHA256") or "").strip().lower()
         try:
             ts = int(self.headers.get("X-OmaLeap-TS") or "0")
         except ValueError:
@@ -349,6 +387,9 @@ class PairHandler(http.server.BaseHTTPRequestHandler):
 
         if kind not in ("file", "tar"):
             self._send_json(400, {"error": "invalid_kind"})
+            return
+        if not lib.valid_nonce(nonce) or not lib.valid_hex64(claimed_sha256):
+            self._send_json(400, {"error": "invalid_auth_headers"})
             return
         if abs(int(time.time()) - ts) > 30:
             self._send_json(403, {"error": "timestamp_out_of_range"})
@@ -365,9 +406,19 @@ class PairHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(403, {"error": "unauthorized_peer"})
             return
 
-        expected = lib.transfer_hmac(local_fp, sender_fp, ts, kind, safe_name, length)
+        peer_secret = lib.get_peer_secret(sender_fp)
+        if not peer_secret:
+            self._send_json(403, {"error": "peer_secret_missing_repair_required"})
+            return
+
+        expected = lib.transfer_hmac(
+            peer_secret, sender_fp, local_fp, ts, nonce, kind, safe_name, length, claimed_sha256
+        )
         if not hmac.compare_digest(sig, expected):
             self._send_json(403, {"error": "invalid_signature"})
+            return
+        if not record_and_check_replay(sender_fp, nonce):
+            self._send_json(403, {"error": "replay_detected"})
             return
 
         receive_dir = Path(cfg.get("receive_dir") or (Path.home() / "Downloads")).expanduser()
@@ -377,13 +428,20 @@ class PairHandler(http.server.BaseHTTPRequestHandler):
         tmp_path = Path(tmp_path_str)
         try:
             remaining = length
+            body_hasher = hashlib.sha256()
             with os.fdopen(tmp_fd, "wb") as out:
                 while remaining > 0:
                     chunk = self.rfile.read(min(65536, remaining))
                     if not chunk:
                         raise IOError("unexpected EOF during transfer")
+                    body_hasher.update(chunk)
                     out.write(chunk)
                     remaining -= len(chunk)
+
+            if not hmac.compare_digest(body_hasher.hexdigest(), claimed_sha256):
+                tmp_path.unlink(missing_ok=True)
+                self._send_json(403, {"error": "payload_digest_mismatch"})
+                return
 
             if kind == "file":
                 dest = lib.unique_dest_path(receive_dir, safe_name, is_dir=False)
@@ -448,10 +506,11 @@ class PairHandler(http.server.BaseHTTPRequestHandler):
         sender_fp = str(body.get("sender_fp") or "").strip().lower()
         sender_host = lib.sanitize_label(str(body.get("sender_host") or self.client_address[0]))
         sig = str(body.get("sig") or "").strip().lower()
+        nonce = str(body.get("nonce") or "").strip().lower()
         url = body.get("url")
         ts = body.get("ts")
 
-        if not isinstance(url, str) or not isinstance(ts, int):
+        if not isinstance(url, str) or not isinstance(ts, int) or not lib.valid_nonce(nonce):
             self._send_json(400, {"error": "invalid_fields"})
             return
         url = url.strip()
@@ -472,9 +531,17 @@ class PairHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(403, {"error": "unauthorized_peer"})
             return
 
-        expected = lib.open_url_hmac(local_fp, sender_fp, ts, url)
+        peer_secret = lib.get_peer_secret(sender_fp)
+        if not peer_secret:
+            self._send_json(403, {"error": "peer_secret_missing_repair_required"})
+            return
+
+        expected = lib.open_url_hmac(peer_secret, sender_fp, local_fp, ts, nonce, url)
         if not hmac.compare_digest(sig, expected):
             self._send_json(403, {"error": "invalid_signature"})
+            return
+        if not record_and_check_replay(sender_fp, nonce):
+            self._send_json(403, {"error": "replay_detected"})
             return
 
         opener = shutil.which("xdg-open")
@@ -523,6 +590,7 @@ class PairHandler(http.server.BaseHTTPRequestHandler):
 
         req_host = lib.sanitize_label(str(body.get("hostname", "")))
         req_fp = str(body.get("fingerprint", "")).strip().lower()
+        req_dh_pub = str(body.get("dh_pub", "")).strip().lower()
         req_edge = str(body.get("requester_edge", "right")).strip().lower()
         req_ips = [str(ip).strip() for ip in (body.get("ips") or []) if lib.valid_ip(str(ip).strip())]
         req_ts_ip = str(body.get("tailscale_ip") or "").strip()
@@ -535,6 +603,9 @@ class PairHandler(http.server.BaseHTTPRequestHandler):
         if not lib.valid_fingerprint(req_fp):
             self._send_json(400, {"error": "invalid_fingerprint"})
             return
+        if not lib.valid_hex64(req_dh_pub):
+            self._send_json(400, {"error": "invalid_dh_pub"})
+            return
         if req_edge not in lib.VALID_EDGES:
             self._send_json(400, {"error": "invalid_edge"})
             return
@@ -545,7 +616,7 @@ class PairHandler(http.server.BaseHTTPRequestHandler):
             return
 
         local_edge = lib.OPPOSITE_EDGE[req_edge]
-        code = lib.pairing_code(local_fp, req_fp)
+        code = lib.pairing_code(local_fp, req_fp, req_dh_pub)
         cfg = lib.load_config()
 
         if cfg["mode"] == "tailscale-only":
@@ -572,6 +643,10 @@ class PairHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(200, {"accepted": False, "reason": "declined", "code": code})
                 return
 
+            resp_dh_priv, resp_dh_pub = lib.x25519_keypair()
+            peer_secret = lib.derive_peer_secret(resp_dh_priv, req_dh_pub, local_fp, req_fp)
+            lib.set_peer_secret(req_fp, peer_secret)
+
             lib.upsert_lan_mouse_client(
                 hostname=req_host,
                 edge=local_edge,
@@ -587,6 +662,7 @@ class PairHandler(http.server.BaseHTTPRequestHandler):
                 "code": code,
                 "hostname": info["hostname"],
                 "fingerprint": info["fingerprint"],
+                "dh_pub": resp_dh_pub.hex(),
                 "lan_ip": info["lan_ip"],
                 "tailscale_ip": info["tailscale_ip"],
                 "edge": local_edge,

@@ -286,7 +286,9 @@ def cmd_pair(args: argparse.Namespace) -> int:
         return 2
 
     target_fp = str(info.get("fingerprint") or "").lower()
-    code = lib.pairing_code(local_fp, target_fp) if lib.valid_fingerprint(target_fp) else "------"
+    req_dh_priv, req_dh_pub = lib.x25519_keypair()
+    req_dh_pub_hex = req_dh_pub.hex()
+    code = lib.pairing_code(local_fp, target_fp, req_dh_pub_hex) if lib.valid_fingerprint(target_fp) else "------"
     if not args.json:
         print(f"Sending link request to {info.get('hostname', target)} ({target_ip}) — verification code: {code}")
         print("Waiting for acceptance on the other machine...")
@@ -303,6 +305,7 @@ def cmd_pair(args: argparse.Namespace) -> int:
             "ips": local_ips,
             "tailscale_ip": local_info["tailscale_ip"],
             "fingerprint": local_fp,
+            "dh_pub": req_dh_pub_hex,
             "requester_edge": edge,
             "kvm_port": cfg["kvm_port"],
         },
@@ -319,6 +322,21 @@ def cmd_pair(args: argparse.Namespace) -> int:
         print(json.dumps(res, indent=2) if args.json else f"Link request not accepted: {resp.get('reason') or resp.get('error')}")
         return 1
 
+    remote_fp = str(resp.get("fingerprint") or target_fp).lower()
+    resp_dh_pub_hex = str(resp.get("dh_pub") or "").strip().lower()
+    if not lib.valid_fingerprint(remote_fp) or not lib.valid_hex64(resp_dh_pub_hex):
+        res = {
+            "status": "failed",
+            "target": info.get("hostname", target),
+            "code": code,
+            "message": "Peer did not complete ephemeral key exchange (update OmaLeap on both machines).",
+        }
+        print(json.dumps(res, indent=2) if args.json else res["message"])
+        return 1
+
+    peer_secret = lib.derive_peer_secret(req_dh_priv, resp_dh_pub_hex, local_fp, remote_fp)
+    lib.set_peer_secret(remote_fp, peer_secret)
+
     remote_ips = [ip for ip in (resp.get("lan_ip"), resp.get("tailscale_ip"), target_ip) if ip and lib.valid_ip(ip)]
     if cfg["mode"] == "tailscale-only":
         remote_ips = [ip for ip in remote_ips if ip.startswith("100.")]
@@ -327,7 +345,7 @@ def cmd_pair(args: argparse.Namespace) -> int:
         hostname=str(resp.get("hostname") or target),
         edge=edge,
         ips=remote_ips,
-        fingerprint=str(resp.get("fingerprint") or target_fp),
+        fingerprint=remote_fp,
         port=cfg["kvm_port"],
         activate=not cfg["paused"],
     )
@@ -366,6 +384,9 @@ def cmd_unpair(args: argparse.Namespace) -> int:
         res = {"status": "not_found", "target": args.target}
         print(json.dumps(res, indent=2) if args.json else f"Client not found: {args.target}")
         return 1
+    for fp, host in lib.authorized_fingerprints().items():
+        if host.lower() == c["hostname"].lower():
+            lib.delete_peer_secret(fp)
     subprocess.run(["lan-mouse", "cli", "remove-client", str(c["id"])], check=True, timeout=5)
     subprocess.run(["lan-mouse", "cli", "save-config"], check=True, timeout=5)
     res = {"status": "unpaired", "client": c}
@@ -576,8 +597,17 @@ def cmd_send(args: argparse.Namespace) -> int:
             src_file = tmp_tar
 
         size = src_file.stat().st_size
+        peer_secret = lib.get_peer_secret(peer_fp)
+        if not peer_secret:
+            msg = f"No pairing secret stored for {peer_host}; re-pair with: omaleap pair {peer_host}"
+            if args.notify:
+                send_notify("OmaLeap", msg)
+            print(json.dumps({"status": "error", "message": msg}) if args.json else msg)
+            return 1
+        payload_sha256 = lib.sha256_file(src_file)
         ts = int(time.time())
-        sig = lib.transfer_hmac(local_fp, peer_fp, ts, kind, send_name, size)
+        nonce = lib.generate_nonce()
+        sig = lib.transfer_hmac(peer_secret, local_fp, peer_fp, ts, nonce, kind, send_name, size, payload_sha256)
 
         if args.notify:
             send_notify("OmaLeap", f"Sending {send_name} ({lib.format_bytes(size)}) to {peer_host}...")
@@ -589,6 +619,8 @@ def cmd_send(args: argparse.Namespace) -> int:
             "X-OmaLeap-Sender-FP": local_fp,
             "X-OmaLeap-Sender-Host": lib.get_hostname(),
             "X-OmaLeap-TS": str(ts),
+            "X-OmaLeap-Nonce": nonce,
+            "X-OmaLeap-SHA256": payload_sha256,
             "X-OmaLeap-Kind": kind,
             "X-OmaLeap-Name": urllib.parse.quote(send_name, safe=""),
             "X-OmaLeap-Sig": sig,
@@ -729,12 +761,22 @@ def cmd_open(args: argparse.Namespace) -> int:
         print(json.dumps({"status": "unreachable", "message": msg}) if args.json else msg)
         return 1
 
+    peer_secret = lib.get_peer_secret(peer_fp)
+    if not peer_secret:
+        msg = f"No pairing secret stored for {peer_host}; re-pair with: omaleap pair {peer_host}"
+        if args.notify:
+            send_notify("OmaLeap", msg)
+        print(json.dumps({"status": "error", "message": msg}) if args.json else msg)
+        return 1
+
     ts = int(time.time())
-    sig = lib.open_url_hmac(local_fp, peer_fp, ts, url)
+    nonce = lib.generate_nonce()
+    sig = lib.open_url_hmac(peer_secret, local_fp, peer_fp, ts, nonce, url)
     payload = {
         "sender_fp": local_fp,
         "sender_host": lib.get_hostname(),
         "ts": ts,
+        "nonce": nonce,
         "sig": sig,
         "url": url,
     }
