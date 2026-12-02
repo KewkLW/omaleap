@@ -353,9 +353,18 @@ def cmd_pair(args: argparse.Namespace) -> int:
         return 1
 
     code = lib.pairing_code(peer_secret, local_fp, target_fp, req_dh_pub_hex, resp_dh_pub_hex)
+    target_name = lib.sanitize_label(str(info.get("hostname") or target))
+    # Always surface the locally derived verification code on the initiator
+    # BEFORE sending /pair-request (including in --json mode for BarWidget.qml),
+    # so both devices display the code for human comparison before trust is saved.
+    print(f"PAIR_CODE {code}", file=sys.stderr, flush=True)
+    send_notify(
+        "OmaLeap — Verify Code",
+        f"Linking with {target_name}: {code} — confirm this exact code matches on {target_name} before accepting.",
+    )
     if not args.json:
-        print(f"Sending link request to {info.get('hostname', target)} ({target_ip}) — verification code: {code}")
-        print("Confirm that the exact same code appears on the other machine before accepting...")
+        print(f"Sending link request to {target_name} ({target_ip}) — verification code: {code}", flush=True)
+        print("Confirm that the exact same code appears on the other machine before accepting...", flush=True)
 
     local_info = lib.local_node_info()
     local_ips = [ip for ip in (local_info["lan_ip"], local_info["tailscale_ip"]) if ip]

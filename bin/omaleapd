@@ -84,15 +84,15 @@ def notify(title: str, body: str, open_path: str | None = None) -> None:
 
 
 def prompt_user_accept(hostname: str, code: str, edge: str, remote_ip: str) -> bool:
-    """Show an interactive Yes/No prompt on the user's desktop."""
+    """Show an interactive Yes/No prompt requiring code comparison on the user's desktop."""
     title = "OmaLeap"
     msg = (
         f"{hostname} ({remote_ip}) wants to link with this machine.\n\n"
         f"Verification code: {code}\n"
         f"Edge on this machine: {edge}\n\n"
-        f"Allow keyboard & mouse control?"
+        f"Confirm this exact code is shown on {hostname} before allowing keyboard & mouse control."
     )
-    notify(title, f"{hostname} wants to link (code {code})")
+    notify(title, f"{hostname} wants to link — confirm code {code} matches on {hostname}")
     if shutil.which("zenity"):
         try:
             r = subprocess.run(
@@ -101,10 +101,10 @@ def prompt_user_accept(hostname: str, code: str, edge: str, remote_ip: str) -> b
                     "--question",
                     "--title", title,
                     "--text", msg,
-                    "--ok-label", "Allow",
+                    "--ok-label", "Codes Match — Allow",
                     "--cancel-label", "Decline",
                     "--timeout", "60",
-                    "--width", "380",
+                    "--width", "400",
                 ],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,

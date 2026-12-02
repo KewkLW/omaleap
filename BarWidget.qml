@@ -24,6 +24,8 @@ BarWidget {
   property var nearbyPeers: []
   property bool scanning: false
   property bool pairingBusy: false
+  property string pairingCode: ""
+  property string pairingTarget: ""
   property string feedbackText: ""
 
   readonly property var edgeOrder: ["right", "left", "top", "bottom"]
@@ -65,6 +67,8 @@ BarWidget {
     var target = peer.lan_ip || peer.tailscale_ip || peer.hostname
     if (!target) return
     pairingBusy = true
+    pairingCode = ""
+    pairingTarget = root.plainSafe(peer.hostname || target)
     feedbackText = ""
     pairProc.command = [root.cliBin, "pair", String(target), "--edge", "right", "--json"]
     pairProc.running = true
@@ -123,9 +127,19 @@ BarWidget {
 
   Process {
     id: pairProc
+    stderr: SplitParser {
+      onRead: function(line) {
+        var m = /^PAIR_CODE\s+([0-9]{3}-[0-9]{3})$/.exec(String(line || "").trim())
+        if (m) {
+          root.pairingCode = m[1]
+        }
+      }
+    }
     stdout: StdioCollector {
       onStreamFinished: {
         root.pairingBusy = false
+        root.pairingCode = ""
+        root.pairingTarget = ""
         try {
           var d = JSON.parse(this.text)
           if (d.status === "linked" && d.client) {
@@ -151,7 +165,11 @@ BarWidget {
         root.scanNearby()
       }
     }
-    onExited: root.pairingBusy = false
+    onExited: {
+      root.pairingBusy = false
+      root.pairingCode = ""
+      root.pairingTarget = ""
+    }
   }
 
   WidgetButton {
@@ -350,6 +368,28 @@ BarWidget {
             text: root.pairingBusy ? strings.t("action.linking") : strings.t("action.link")
             onClicked: root.pairPeer(modelData)
           }
+        }
+      }
+
+      RowLayout {
+        visible: root.pairingBusy && root.pairingCode.length > 0
+        width: parent.width
+        spacing: Style.space(6)
+
+        Text {
+          textFormat: Text.PlainText
+          text: strings.t("msg.verifyCode").arg(root.pairingTarget).arg(root.pairingCode)
+          color: Commons.Color.popups.text
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
+          font.bold: true
+          wrapMode: Text.WordWrap
+          Layout.fillWidth: true
+        }
+
+        Button {
+          text: strings.t("action.cancel")
+          onClicked: pairProc.running = false
         }
       }
 
