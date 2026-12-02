@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hmac
 import http.client
 import json
 import os
@@ -286,26 +287,95 @@ def cmd_pair(args: argparse.Namespace) -> int:
         return 2
 
     target_fp = str(info.get("fingerprint") or "").lower()
+    if not lib.valid_fingerprint(target_fp):
+        res = {
+            "status": "failed",
+            "target": info.get("hostname", target),
+            "message": "Peer did not advertise a valid lan-mouse certificate fingerprint.",
+        }
+        print(json.dumps(res, indent=2) if args.json else res["message"])
+        return 1
+
     req_dh_priv, req_dh_pub = lib.x25519_keypair()
     req_dh_pub_hex = req_dh_pub.hex()
-    code = lib.pairing_code(local_fp, target_fp, req_dh_pub_hex) if lib.valid_fingerprint(target_fp) else "------"
+    req_nonce = lib.generate_nonce()
+    req_commit = lib.pair_commit(req_dh_pub_hex, req_nonce)
+
+    init_code, init_resp = http_post_json(
+        f"http://{target_ip}:{port}/pair-init",
+        {
+            "fingerprint": local_fp,
+            "commit": req_commit,
+        },
+        timeout=10.0,
+    )
+    if init_code != 200:
+        res = {
+            "status": "failed",
+            "target": info.get("hostname", target),
+            "message": f"Peer failed to start key exchange: {init_resp.get('error') or init_code}",
+        }
+        print(json.dumps(res, indent=2) if args.json else res["message"])
+        return 1
+
+    pair_id = str(init_resp.get("pair_id") or "").strip().lower()
+    init_fp = str(init_resp.get("fingerprint") or "").strip().lower()
+    resp_dh_pub_hex = str(init_resp.get("dh_pub") or "").strip().lower()
+    resp_nonce = str(init_resp.get("resp_nonce") or "").strip().lower()
+    if (
+        not lib.valid_nonce(pair_id)
+        or init_fp != target_fp
+        or not lib.valid_hex64(resp_dh_pub_hex)
+        or not lib.valid_nonce(resp_nonce)
+    ):
+        res = {
+            "status": "failed",
+            "target": info.get("hostname", target),
+            "message": "Peer returned an invalid key-exchange response (update OmaLeap on both machines).",
+        }
+        print(json.dumps(res, indent=2) if args.json else res["message"])
+        return 1
+
+    try:
+        peer_secret = lib.derive_peer_secret(
+            req_dh_priv,
+            resp_dh_pub_hex,
+            local_fp,
+            target_fp,
+            req_dh_pub_hex,
+            resp_dh_pub_hex,
+            req_nonce,
+            resp_nonce,
+        )
+    except ValueError as exc:
+        res = {"status": "failed", "target": info.get("hostname", target), "message": str(exc)}
+        print(json.dumps(res, indent=2) if args.json else res["message"])
+        return 1
+
+    code = lib.pairing_code(peer_secret, local_fp, target_fp, req_dh_pub_hex, resp_dh_pub_hex)
     if not args.json:
         print(f"Sending link request to {info.get('hostname', target)} ({target_ip}) — verification code: {code}")
-        print("Waiting for acceptance on the other machine...")
+        print("Confirm that the exact same code appears on the other machine before accepting...")
 
     local_info = lib.local_node_info()
     local_ips = [ip for ip in (local_info["lan_ip"], local_info["tailscale_ip"]) if ip]
     if cfg["mode"] == "tailscale-only":
         local_ips = [ip for ip in local_ips if ip.startswith("100.")]
 
+    req_mac = lib.pair_request_mac(
+        peer_secret, pair_id, local_fp, target_fp, req_dh_pub_hex, resp_dh_pub_hex, edge
+    )
     status_code, resp = http_post_json(
         f"http://{target_ip}:{port}/pair-request",
         {
+            "pair_id": pair_id,
             "hostname": local_info["hostname"],
             "ips": local_ips,
             "tailscale_ip": local_info["tailscale_ip"],
             "fingerprint": local_fp,
             "dh_pub": req_dh_pub_hex,
+            "req_nonce": req_nonce,
+            "mac": req_mac,
             "requester_edge": edge,
             "kvm_port": cfg["kvm_port"],
         },
@@ -322,19 +392,42 @@ def cmd_pair(args: argparse.Namespace) -> int:
         print(json.dumps(res, indent=2) if args.json else f"Link request not accepted: {resp.get('reason') or resp.get('error')}")
         return 1
 
-    remote_fp = str(resp.get("fingerprint") or target_fp).lower()
-    resp_dh_pub_hex = str(resp.get("dh_pub") or "").strip().lower()
-    if not lib.valid_fingerprint(remote_fp) or not lib.valid_hex64(resp_dh_pub_hex):
+    remote_fp = str(resp.get("fingerprint") or "").strip().lower()
+    resp_pub_confirm = str(resp.get("dh_pub") or "").strip().lower()
+    resp_pair_id = str(resp.get("pair_id") or "").strip().lower()
+    resp_mac = str(resp.get("mac") or "").strip().lower()
+    resp_host = str(resp.get("hostname") or "")
+    resp_lan = str(resp.get("lan_ip") or "")
+    resp_ts = str(resp.get("tailscale_ip") or "")
+    resp_edge = str(resp.get("edge") or "")
+    expected_resp_mac = lib.pair_response_mac(
+        peer_secret,
+        pair_id,
+        target_fp,
+        local_fp,
+        req_dh_pub_hex,
+        resp_dh_pub_hex,
+        resp_host,
+        resp_lan,
+        resp_ts,
+        resp_edge,
+    )
+    if (
+        resp_pair_id != pair_id
+        or remote_fp != target_fp
+        or resp_pub_confirm != resp_dh_pub_hex
+        or not lib.valid_hex64(resp_mac)
+        or not hmac.compare_digest(resp_mac, expected_resp_mac)
+    ):
         res = {
             "status": "failed",
             "target": info.get("hostname", target),
             "code": code,
-            "message": "Peer did not complete ephemeral key exchange (update OmaLeap on both machines).",
+            "message": "Peer pairing response failed authentication check; refusing to store secret.",
         }
         print(json.dumps(res, indent=2) if args.json else res["message"])
         return 1
 
-    peer_secret = lib.derive_peer_secret(req_dh_priv, resp_dh_pub_hex, local_fp, remote_fp)
     lib.set_peer_secret(remote_fp, peer_secret)
 
     remote_ips = [ip for ip in (resp.get("lan_ip"), resp.get("tailscale_ip"), target_ip) if ip and lib.valid_ip(ip)]

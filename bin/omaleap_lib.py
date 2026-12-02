@@ -260,14 +260,35 @@ def x25519_keypair() -> tuple[bytes, bytes]:
     return priv, pub
 
 
-def derive_peer_secret(priv_bytes: bytes, peer_pub_hex: str, fp_a: str, fp_b: str) -> str:
-    if not valid_hex64(peer_pub_hex):
-        raise ValueError("Invalid ephemeral public key")
+def pair_commit(dh_pub_hex: str, nonce_hex: str) -> str:
+    if not valid_hex64(dh_pub_hex) or not valid_nonce(nonce_hex):
+        raise ValueError("Invalid key or nonce for pairing commitment")
+    msg = f"omaleap-pair-commit-v3|{dh_pub_hex.lower()}|{nonce_hex.lower()}".encode("utf-8")
+    return hashlib.sha256(msg).hexdigest()
+
+
+def derive_peer_secret(
+    priv_bytes: bytes,
+    peer_pub_hex: str,
+    fp_a: str,
+    fp_b: str,
+    req_pub_hex: str,
+    resp_pub_hex: str,
+    req_nonce: str,
+    resp_nonce: str,
+) -> str:
+    for val in (peer_pub_hex, req_pub_hex, resp_pub_hex):
+        if not valid_hex64(val):
+            raise ValueError("Invalid ephemeral public key")
+    for val in (req_nonce, resp_nonce):
+        if not valid_nonce(val):
+            raise ValueError("Invalid pairing nonce")
     shared = x25519(priv_bytes, bytes.fromhex(peer_pub_hex))
     if shared == b"\x00" * 32:
         raise ValueError("Low-order X25519 public key")
-    pair = "|".join(sorted([fp_a.lower(), fp_b.lower()])).encode("utf-8")
-    return hashlib.sha256(b"omaleap-peer-secret-v2|" + shared + b"|" + pair).hexdigest()
+    pair = "|".join(sorted([fp_a.lower(), fp_b.lower()]))
+    transcript = f"{pair}|{req_pub_hex.lower()}|{resp_pub_hex.lower()}|{req_nonce.lower()}|{resp_nonce.lower()}".encode("utf-8")
+    return hashlib.sha256(b"omaleap-peer-secret-v3|" + shared + b"|" + transcript).hexdigest()
 
 
 def load_peer_secrets() -> dict[str, str]:
@@ -326,13 +347,54 @@ def delete_peer_secret(peer_fp: str) -> None:
         save_peer_secrets(data)
 
 
-def pairing_code(fp_a: str, fp_b: str, dh_pub_hex: str = "") -> str:
+def pairing_code(
+    peer_secret_hex: str,
+    fp_a: str,
+    fp_b: str,
+    req_pub_hex: str,
+    resp_pub_hex: str,
+) -> str:
     pair = "|".join(sorted([fp_a.lower(), fp_b.lower()]))
-    if dh_pub_hex:
-        pair = f"{pair}|{dh_pub_hex.lower()}"
-    digest = hashlib.sha256(pair.encode("utf-8")).digest()
+    msg = f"omaleap-pair-sas-v3|{pair}|{req_pub_hex.lower()}|{resp_pub_hex.lower()}".encode("utf-8")
+    digest = hmac.new(bytes.fromhex(peer_secret_hex), msg, hashlib.sha256).digest()
     num = int.from_bytes(digest[:4], "big") % 1_000_000
     return f"{num // 1000:03d}-{num % 1000:03d}"
+
+
+def pair_request_mac(
+    peer_secret_hex: str,
+    pair_id: str,
+    req_fp: str,
+    resp_fp: str,
+    req_pub_hex: str,
+    resp_pub_hex: str,
+    edge: str,
+) -> str:
+    msg = (
+        f"pair-req-v3|{pair_id.lower()}|{req_fp.lower()}|{resp_fp.lower()}|"
+        f"{req_pub_hex.lower()}|{resp_pub_hex.lower()}|{edge}"
+    )
+    return _hmac_v2(peer_secret_hex, msg)
+
+
+def pair_response_mac(
+    peer_secret_hex: str,
+    pair_id: str,
+    resp_fp: str,
+    req_fp: str,
+    req_pub_hex: str,
+    resp_pub_hex: str,
+    hostname: str,
+    lan_ip: str,
+    tailscale_ip: str,
+    edge: str,
+) -> str:
+    msg = (
+        f"pair-resp-v3|{pair_id.lower()}|{resp_fp.lower()}|{req_fp.lower()}|"
+        f"{req_pub_hex.lower()}|{resp_pub_hex.lower()}|"
+        f"{hostname}|{lan_ip}|{tailscale_ip}|{edge}"
+    )
+    return _hmac_v2(peer_secret_hex, msg)
 
 
 def authorized_fingerprints() -> dict[str, str]:

@@ -31,6 +31,10 @@ MAX_CLIP_BODY_BYTES = 320 * 1024
 MAX_URL_BYTES = 4096
 MAX_TRANSFER_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB
 PAIR_LOCK = threading.Lock()
+PAIR_SESSIONS_LOCK = threading.Lock()
+PAIR_SESSIONS: dict[str, dict[str, object]] = {}
+PAIR_SESSION_TTL = 90.0
+MAX_PAIR_SESSIONS = 16
 
 CLIP_STATE_LOCK = threading.Lock()
 LAST_CLIP_HASH = ""
@@ -559,6 +563,70 @@ class PairHandler(http.server.BaseHTTPRequestHandler):
         notify("OmaLeap", f"Opened {host_label} from {sender_host}")
         self._send_json(200, {"status": "ok", "url": url})
 
+    def _handle_pair_init(self) -> None:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            self._send_json(400, {"error": "invalid_content_length"})
+            return
+        if length <= 0 or length > MAX_PAIR_BODY_BYTES:
+            self._send_json(413, {"error": "payload_too_large"})
+            return
+
+        try:
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+        except Exception:
+            self._send_json(400, {"error": "invalid_json"})
+            return
+
+        req_fp = str(body.get("fingerprint", "")).strip().lower()
+        req_commit = str(body.get("commit", "")).strip().lower()
+        if not lib.valid_fingerprint(req_fp):
+            self._send_json(400, {"error": "invalid_fingerprint"})
+            return
+        if not lib.valid_hex64(req_commit):
+            self._send_json(400, {"error": "invalid_commit"})
+            return
+
+        cfg = lib.load_config()
+        remote_ip = self.client_address[0]
+        if cfg["mode"] == "tailscale-only" and not remote_ip.startswith("100."):
+            self._send_json(403, {"error": "tailscale_only_mode"})
+            return
+
+        local_fp = lib.get_fingerprint()
+        if not local_fp:
+            self._send_json(503, {"error": "local_lan_mouse_cert_missing"})
+            return
+
+        now = time.monotonic()
+        with PAIR_SESSIONS_LOCK:
+            expired = [k for k, v in PAIR_SESSIONS.items() if now - float(v["created_at"]) > PAIR_SESSION_TTL]
+            for k in expired:
+                PAIR_SESSIONS.pop(k, None)
+            if len(PAIR_SESSIONS) >= MAX_PAIR_SESSIONS:
+                self._send_json(429, {"error": "too_many_pair_sessions"})
+                return
+            pair_id = lib.generate_nonce()
+            resp_dh_priv, resp_dh_pub = lib.x25519_keypair()
+            resp_dh_pub_hex = resp_dh_pub.hex()
+            resp_nonce = lib.generate_nonce()
+            PAIR_SESSIONS[pair_id] = {
+                "req_fp": req_fp,
+                "req_commit": req_commit,
+                "resp_dh_priv": resp_dh_priv,
+                "resp_dh_pub_hex": resp_dh_pub_hex,
+                "resp_nonce": resp_nonce,
+                "created_at": now,
+            }
+
+        self._send_json(200, {
+            "pair_id": pair_id,
+            "fingerprint": local_fp,
+            "dh_pub": resp_dh_pub_hex,
+            "resp_nonce": resp_nonce,
+        })
+
     def do_POST(self) -> None:
         if self.path == "/clipboard":
             self._handle_clipboard()
@@ -568,6 +636,9 @@ class PairHandler(http.server.BaseHTTPRequestHandler):
             return
         if self.path == "/open-url":
             self._handle_open_url()
+            return
+        if self.path == "/pair-init":
+            self._handle_pair_init()
             return
         if self.path != "/pair-request":
             self._send_json(404, {"error": "not_found"})
@@ -588,9 +659,12 @@ class PairHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(400, {"error": "invalid_json"})
             return
 
+        pair_id = str(body.get("pair_id", "")).strip().lower()
         req_host = lib.sanitize_label(str(body.get("hostname", "")))
         req_fp = str(body.get("fingerprint", "")).strip().lower()
         req_dh_pub = str(body.get("dh_pub", "")).strip().lower()
+        req_nonce = str(body.get("req_nonce", "")).strip().lower()
+        req_mac = str(body.get("mac", "")).strip().lower()
         req_edge = str(body.get("requester_edge", "right")).strip().lower()
         req_ips = [str(ip).strip() for ip in (body.get("ips") or []) if lib.valid_ip(str(ip).strip())]
         req_ts_ip = str(body.get("tailscale_ip") or "").strip()
@@ -600,11 +674,20 @@ class PairHandler(http.server.BaseHTTPRequestHandler):
         if lib.valid_ip(remote_ip) and remote_ip not in req_ips:
             req_ips.insert(0, remote_ip)
 
+        if not lib.valid_nonce(pair_id):
+            self._send_json(400, {"error": "invalid_pair_id"})
+            return
         if not lib.valid_fingerprint(req_fp):
             self._send_json(400, {"error": "invalid_fingerprint"})
             return
         if not lib.valid_hex64(req_dh_pub):
             self._send_json(400, {"error": "invalid_dh_pub"})
+            return
+        if not lib.valid_nonce(req_nonce):
+            self._send_json(400, {"error": "invalid_req_nonce"})
+            return
+        if not lib.valid_hex64(req_mac):
+            self._send_json(400, {"error": "invalid_mac"})
             return
         if req_edge not in lib.VALID_EDGES:
             self._send_json(400, {"error": "invalid_edge"})
@@ -615,8 +698,47 @@ class PairHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(503, {"error": "local_lan_mouse_cert_missing"})
             return
 
+        now = time.monotonic()
+        with PAIR_SESSIONS_LOCK:
+            sess = PAIR_SESSIONS.pop(pair_id, None)
+        if not sess or (now - float(sess["created_at"]) > PAIR_SESSION_TTL):
+            self._send_json(400, {"error": "unknown_or_expired_pair_session"})
+            return
+        if sess["req_fp"] != req_fp:
+            self._send_json(403, {"error": "pair_fingerprint_mismatch"})
+            return
+        expected_commit = lib.pair_commit(req_dh_pub, req_nonce)
+        if not hmac.compare_digest(expected_commit, str(sess["req_commit"])):
+            self._send_json(403, {"error": "pair_commitment_mismatch"})
+            return
+
+        resp_dh_priv = sess["resp_dh_priv"]
+        resp_dh_pub_hex = str(sess["resp_dh_pub_hex"])
+        resp_nonce = str(sess["resp_nonce"])
+        try:
+            peer_secret = lib.derive_peer_secret(
+                resp_dh_priv,
+                req_dh_pub,
+                local_fp,
+                req_fp,
+                req_dh_pub,
+                resp_dh_pub_hex,
+                req_nonce,
+                resp_nonce,
+            )
+        except ValueError as exc:
+            self._send_json(400, {"error": str(exc)})
+            return
+
+        expected_req_mac = lib.pair_request_mac(
+            peer_secret, pair_id, req_fp, local_fp, req_dh_pub, resp_dh_pub_hex, req_edge
+        )
+        if not hmac.compare_digest(req_mac, expected_req_mac):
+            self._send_json(403, {"error": "invalid_pair_mac"})
+            return
+
         local_edge = lib.OPPOSITE_EDGE[req_edge]
-        code = lib.pairing_code(local_fp, req_fp, req_dh_pub)
+        code = lib.pairing_code(peer_secret, local_fp, req_fp, req_dh_pub, resp_dh_pub_hex)
         cfg = lib.load_config()
 
         if cfg["mode"] == "tailscale-only":
@@ -643,8 +765,6 @@ class PairHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(200, {"accepted": False, "reason": "declined", "code": code})
                 return
 
-            resp_dh_priv, resp_dh_pub = lib.x25519_keypair()
-            peer_secret = lib.derive_peer_secret(resp_dh_priv, req_dh_pub, local_fp, req_fp)
             lib.set_peer_secret(req_fp, peer_secret)
 
             lib.upsert_lan_mouse_client(
@@ -656,17 +776,34 @@ class PairHandler(http.server.BaseHTTPRequestHandler):
                 activate=not cfg["paused"],
             )
             info = lib.local_node_info()
+            resp_host = str(info["hostname"])
+            resp_lan = str(info["lan_ip"] or "")
+            resp_ts = str(info["tailscale_ip"] or "")
+            resp_mac = lib.pair_response_mac(
+                peer_secret,
+                pair_id,
+                local_fp,
+                req_fp,
+                req_dh_pub,
+                resp_dh_pub_hex,
+                resp_host,
+                resp_lan,
+                resp_ts,
+                local_edge,
+            )
             notify("OmaLeap", f"Linked with {req_host} on {local_edge} edge")
             self._send_json(200, {
                 "accepted": True,
+                "pair_id": pair_id,
                 "code": code,
-                "hostname": info["hostname"],
-                "fingerprint": info["fingerprint"],
-                "dh_pub": resp_dh_pub.hex(),
+                "hostname": resp_host,
+                "fingerprint": local_fp,
+                "dh_pub": resp_dh_pub_hex,
                 "lan_ip": info["lan_ip"],
                 "tailscale_ip": info["tailscale_ip"],
                 "edge": local_edge,
                 "mode": info["mode"],
+                "mac": resp_mac,
             })
         except Exception as exc:
             self._send_json(500, {"accepted": False, "error": str(exc)})
