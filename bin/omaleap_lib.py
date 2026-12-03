@@ -377,6 +377,22 @@ def pair_request_mac(
     return _hmac_v2(peer_secret_hex, msg)
 
 
+def pair_commit_mac(
+    peer_secret_hex: str,
+    pair_id: str,
+    req_fp: str,
+    resp_fp: str,
+    req_pub_hex: str,
+    resp_pub_hex: str,
+) -> str:
+    """Sent by the initiator after its person confirmed the code; the responder saves trust only on this."""
+    msg = (
+        f"pair-commit-v1|{pair_id.lower()}|{req_fp.lower()}|{resp_fp.lower()}|"
+        f"{req_pub_hex.lower()}|{resp_pub_hex.lower()}"
+    )
+    return _hmac_v2(peer_secret_hex, msg)
+
+
 def pair_response_mac(
     peer_secret_hex: str,
     pair_id: str,

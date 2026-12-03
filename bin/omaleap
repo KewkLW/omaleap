@@ -486,6 +486,26 @@ def cmd_pair(args: argparse.Namespace) -> int:
         print(json.dumps(res, indent=2) if args.json else res["message"])
         return 1
 
+    # Both people confirmed. Tell the responder to save its side; save ours only if it did,
+    # so a cancel or failure on either side leaves no one-sided link.
+    commit_status, commit_resp = http_post_json(
+        f"http://{target_ip}:{port}/pair-commit",
+        {
+            "pair_id": pair_id,
+            "mac": lib.pair_commit_mac(peer_secret, pair_id, local_fp, target_fp, req_dh_pub_hex, resp_dh_pub_hex),
+        },
+        timeout=15.0,
+    )
+    if commit_status != 200 or commit_resp.get("committed") is not True:
+        res = {
+            "status": "failed",
+            "target": info.get("hostname", target),
+            "code": code,
+            "message": f"{target_name} did not save the link ({commit_resp.get('error') or commit_status}); nothing was saved here. Update OmaLeap on both machines if this repeats.",
+        }
+        print(json.dumps(res, indent=2) if args.json else res["message"])
+        return 1
+
     lib.set_peer_secret(remote_fp, peer_secret)
 
     remote_ips = [ip for ip in (resp.get("lan_ip"), resp.get("tailscale_ip"), target_ip) if ip and lib.valid_ip(ip)]

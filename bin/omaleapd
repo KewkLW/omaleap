@@ -35,6 +35,10 @@ PAIR_SESSIONS_LOCK = threading.Lock()
 PAIR_SESSIONS: dict[str, dict[str, object]] = {}
 PAIR_SESSION_TTL = 90.0
 MAX_PAIR_SESSIONS = 16
+# After the person here clicks Allow, trust is held here until the initiator's
+# person confirms the code too and sends /pair-commit. Nothing is saved before that.
+PAIR_COMMITS: dict[str, dict[str, object]] = {}
+PAIR_COMMIT_TTL = 180.0
 
 CLIP_STATE_LOCK = threading.Lock()
 LAST_CLIP_HASH = ""
@@ -627,6 +631,68 @@ class PairHandler(http.server.BaseHTTPRequestHandler):
             "resp_nonce": resp_nonce,
         })
 
+    def _handle_pair_commit(self) -> None:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            self._send_json(400, {"error": "invalid_content_length"})
+            return
+        if length <= 0 or length > MAX_PAIR_BODY_BYTES:
+            self._send_json(413, {"error": "payload_too_large"})
+            return
+        try:
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+        except Exception:
+            self._send_json(400, {"error": "invalid_json"})
+            return
+        pair_id = str(body.get("pair_id", "")).strip().lower()
+        mac = str(body.get("mac", "")).strip().lower()
+        if not lib.valid_nonce(pair_id) or not lib.valid_hex64(mac):
+            self._send_json(400, {"error": "invalid_commit"})
+            return
+        local_fp = lib.get_fingerprint()
+        if not local_fp:
+            self._send_json(503, {"error": "local_lan_mouse_cert_missing"})
+            return
+
+        now = time.monotonic()
+        with PAIR_SESSIONS_LOCK:
+            pend = PAIR_COMMITS.get(pair_id)
+            if not pend or now - float(pend["created_at"]) > PAIR_COMMIT_TTL:
+                PAIR_COMMITS.pop(pair_id, None)
+                self._send_json(400, {"error": "unknown_or_expired_link"})
+                return
+            expected = lib.pair_commit_mac(
+                str(pend["peer_secret"]),
+                pair_id,
+                str(pend["req_fp"]),
+                local_fp,
+                str(pend["req_dh_pub"]),
+                str(pend["resp_dh_pub_hex"]),
+            )
+            if not hmac.compare_digest(mac, expected):
+                # A forged commit does not consume the pending link.
+                self._send_json(403, {"error": "invalid_commit_mac"})
+                return
+            PAIR_COMMITS.pop(pair_id, None)
+
+        cfg = lib.load_config()
+        try:
+            lib.set_peer_secret(str(pend["req_fp"]), str(pend["peer_secret"]))
+            lib.upsert_lan_mouse_client(
+                hostname=str(pend["req_host"]),
+                edge=str(pend["local_edge"]),
+                ips=list(pend["req_ips"]),
+                fingerprint=str(pend["req_fp"]),
+                port=cfg["kvm_port"],
+                activate=not cfg["paused"],
+            )
+        except Exception as exc:
+            self._send_json(500, {"committed": False, "error": str(exc)})
+            return
+        notify("OmaLeap", f"Linked with {pend['req_host']} on {pend['local_edge']} edge")
+        self._send_json(200, {"committed": True})
+
     def do_POST(self) -> None:
         if self.path == "/clipboard":
             self._handle_clipboard()
@@ -639,6 +705,9 @@ class PairHandler(http.server.BaseHTTPRequestHandler):
             return
         if self.path == "/pair-init":
             self._handle_pair_init()
+            return
+        if self.path == "/pair-commit":
+            self._handle_pair_commit()
             return
         if self.path != "/pair-request":
             self._send_json(404, {"error": "not_found"})
@@ -765,16 +834,24 @@ class PairHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(200, {"accepted": False, "reason": "declined", "code": code})
                 return
 
-            lib.set_peer_secret(req_fp, peer_secret)
-
-            lib.upsert_lan_mouse_client(
-                hostname=req_host,
-                edge=local_edge,
-                ips=req_ips,
-                fingerprint=req_fp,
-                port=cfg["kvm_port"],
-                activate=not cfg["paused"],
-            )
+            # Hold trust until the initiator's person confirms the code (/pair-commit).
+            now = time.monotonic()
+            with PAIR_SESSIONS_LOCK:
+                for k in [k for k, v in PAIR_COMMITS.items() if now - float(v["created_at"]) > PAIR_COMMIT_TTL]:
+                    PAIR_COMMITS.pop(k, None)
+                if len(PAIR_COMMITS) >= MAX_PAIR_SESSIONS:
+                    self._send_json(429, {"error": "too_many_pending_links"})
+                    return
+                PAIR_COMMITS[pair_id] = {
+                    "peer_secret": peer_secret,
+                    "req_fp": req_fp,
+                    "req_host": req_host,
+                    "req_dh_pub": req_dh_pub,
+                    "resp_dh_pub_hex": resp_dh_pub_hex,
+                    "local_edge": local_edge,
+                    "req_ips": req_ips,
+                    "created_at": now,
+                }
             info = lib.local_node_info()
             resp_host = str(info["hostname"])
             resp_lan = str(info["lan_ip"] or "")
@@ -791,7 +868,7 @@ class PairHandler(http.server.BaseHTTPRequestHandler):
                 resp_ts,
                 local_edge,
             )
-            notify("OmaLeap", f"Linked with {req_host} on {local_edge} edge")
+            notify("OmaLeap", f"Allowed {req_host}; waiting for it to confirm code {code} on its side")
             self._send_json(200, {
                 "accepted": True,
                 "pair_id": pair_id,
