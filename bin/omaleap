@@ -210,9 +210,120 @@ def resolve_client(identifier: str) -> dict[str, Any] | None:
     return None
 
 
+def resolve_plugin_root() -> Path | None:
+    """The plugin folder to install from. When this is the installed copy in ~/.local/bin,
+    use the folder recorded at install time; None if that is unknown or gone."""
+    here = Path(__file__).resolve().parent
+    if here != lib.INSTALL_BIN.resolve():
+        return here.parent
+    root = lib.read_install_state().get("plugin_root")
+    if root and lib.code_id(Path(str(root)) / "bin"):
+        return Path(str(root))
+    return None
+
+
+PLUGIN_ROOT = resolve_plugin_root()
+USER_SYSTEMD = Path.home() / ".config" / "systemd" / "user"
+NAUTILUS_DST = Path.home() / ".local" / "share" / "nautilus-python" / "extensions" / "omaleap.py"
+
+
+def install_targets() -> list[tuple[Path, Path, int]]:
+    """(source in the plugin folder, installed copy, mode) for everything setup installs."""
+    t = [(PLUGIN_ROOT / "bin" / n, lib.INSTALL_BIN / n, 0o644 if n.endswith(".py") else 0o755) for n in lib.CODE_FILES]
+    t += [(PLUGIN_ROOT / "systemd" / u, USER_SYSTEMD / u, 0o644) for u in ("lan-mouse.service", "omaleapd.service")]
+    if (PLUGIN_ROOT / "nautilus" / "omaleap.py").exists():
+        t.append((PLUGIN_ROOT / "nautilus" / "omaleap.py", NAUTILUS_DST, 0o644))
+    return t
+
+
+def install_copies() -> list[Path]:
+    """Copy every out-of-date file from the plugin folder into place (atomically). Returns what changed."""
+    changed = []
+    for src, dst, mode in install_targets():
+        if dst.exists() and dst.read_bytes() == src.read_bytes():
+            continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dst.with_name(f".{dst.name}.omaleap-tmp")
+        shutil.copyfile(src, tmp)
+        tmp.chmod(mode)
+        tmp.replace(dst)
+        changed.append(dst)
+    cid = lib.code_id(lib.INSTALL_BIN)
+    if cid:
+        lib.write_install_state(PLUGIN_ROOT, cid)
+    return changed
+
+
+def service_active(name: str) -> bool:
+    return subprocess.run(["systemctl", "--user", "is-active", "--quiet", name], timeout=5).returncode == 0
+
+
+def daemon_code_id() -> str:
+    try:
+        return lib.DAEMON_CODE_ID_PATH.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def sync_install() -> dict[str, Any]:
+    """After a plugin update: replace the installed copies and restart omaleapd if it runs older code.
+
+    Does nothing before `omaleap setup` has installed anything. Returns
+    {"ok": bool, "updated": [...], "restarted": [...], "error": str}.
+    """
+    res: dict[str, Any] = {"ok": True, "updated": [], "restarted": [], "error": ""}
+    if PLUGIN_ROOT is None or not (lib.INSTALL_BIN / "omaleapd").exists():
+        return res
+    import fcntl
+    lib.RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    lock_fd = os.open(lib.RUNTIME_DIR / "install-sync.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)  # one sync at a time (widget status vs pair)
+        return _sync_install_locked(res)
+    finally:
+        os.close(lock_fd)
+
+
+def _sync_install_locked(res: dict[str, Any]) -> dict[str, Any]:
+    assert PLUGIN_ROOT is not None
+    plugin_cid = lib.code_id(PLUGIN_ROOT / "bin")
+    daemon_was_active = service_active("omaleapd.service")
+    try:
+        changed = install_copies()
+        res["updated"] = [str(p) for p in changed]
+        if any(p.parent == USER_SYSTEMD for p in changed):
+            subprocess.run(["systemctl", "--user", "daemon-reload"], check=True, timeout=10)
+        restart = []
+        if daemon_was_active and daemon_code_id() != plugin_cid:
+            restart.append("omaleapd.service")
+        if USER_SYSTEMD / "lan-mouse.service" in changed and service_active("lan-mouse.service"):
+            restart.append("lan-mouse.service")
+        if restart:
+            subprocess.run(["systemctl", "--user", "restart", *restart], check=True, timeout=15)
+            res["restarted"] = restart
+    except Exception as exc:
+        res["ok"] = False
+        res["error"] = str(exc)
+        return res
+    if lib.code_id(lib.INSTALL_BIN) != plugin_cid:
+        res["ok"] = False
+        res["error"] = "installed copies still differ from the plugin"
+    elif daemon_was_active:
+        # The daemon publishes its code id once it is listening; give a restart a moment.
+        for _ in range(50):
+            if daemon_code_id() == plugin_cid and service_active("omaleapd.service"):
+                break
+            time.sleep(0.1)
+        else:
+            res["ok"] = False
+            res["error"] = "omaleapd did not come back on the updated code"
+    return res
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     st = build_status()
     if args.json:
+        st["install_sync"] = getattr(args, "sync_result", None)
         print(json.dumps(st, indent=2))
         return 0
     print(f"OmaLeap v{st['version']} — {st['hostname']}")
@@ -285,6 +396,11 @@ def confirm_code_locally(args: argparse.Namespace, code: str, target_name: str) 
 
 
 def cmd_pair(args: argparse.Namespace) -> int:
+    sync = getattr(args, "sync_result", None) or sync_install()
+    if not sync["ok"]:
+        res = {"status": "error", "message": f"OmaLeap could not finish updating its installed copies ({sync['error']}); run: omaleap setup"}
+        print(json.dumps(res, indent=2) if args.json else res["message"])
+        return 1
     cfg = lib.load_config()
     port = cfg["pair_port"]
     edge = args.edge
@@ -972,7 +1088,9 @@ def cmd_open(args: argparse.Namespace) -> int:
 
 
 def cmd_setup(args: argparse.Namespace) -> int:
-    root = Path(__file__).resolve().parent.parent
+    if PLUGIN_ROOT is None:
+        print("Run setup from the plugin folder: ~/.config/omarchy/plugins/kewk.omaleap/bin/omaleap setup")
+        return 1
     if not shutil.which("lan-mouse"):
         if not args.yes:
             ans = input("OmaLeap needs lan-mouse (Arch extra repo). Install with pacman? [Y/n] ").strip().lower()
@@ -981,25 +1099,7 @@ def cmd_setup(args: argparse.Namespace) -> int:
                 return 0
         subprocess.run(["sudo", "pacman", "-S", "--noconfirm", "--needed", "lan-mouse"], check=True)
 
-    local_bin = Path.home() / ".local" / "bin"
-    user_systemd = Path.home() / ".config" / "systemd" / "user"
-    local_bin.mkdir(parents=True, exist_ok=True)
-    user_systemd.mkdir(parents=True, exist_ok=True)
-
-    for script in ("omaleap", "omaleapd", "omaleap-unpark"):
-        dst = local_bin / script
-        shutil.copy2(root / "bin" / script, dst)
-        dst.chmod(0o755)
-    shutil.copy2(root / "bin" / "omaleap_lib.py", local_bin / "omaleap_lib.py")
-
-    for unit in ("lan-mouse.service", "omaleapd.service"):
-        shutil.copy2(root / "systemd" / unit, user_systemd / unit)
-
-    nautilus_src = root / "nautilus" / "omaleap.py"
-    if nautilus_src.exists():
-        nautilus_dir = Path.home() / ".local" / "share" / "nautilus-python" / "extensions"
-        nautilus_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(nautilus_src, nautilus_dir / "omaleap.py")
+    install_copies()
 
     if shutil.which("ufw"):
         try:
@@ -1113,6 +1213,10 @@ def main() -> int:
     p_restart.set_defaults(func=cmd_restart)
 
     args = parser.parse_args()
+    if args.cmd != "setup":
+        args.sync_result = sync_install()
+        if not args.sync_result["ok"]:
+            print(f"omaleap: installed copies are out of date: {args.sync_result['error']}", file=sys.stderr)
     return args.func(args)
 
 

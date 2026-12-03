@@ -22,6 +22,14 @@ LAN_MOUSE_DIR = Path.home() / ".config" / "lan-mouse"
 LAN_MOUSE_CERT = LAN_MOUSE_DIR / "lan-mouse.pem"
 RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "omaleap"
 PENDING_PATH = RUNTIME_DIR / "pending.json"
+# Where `omaleap setup` installs the code, and which code it installed. A plugin
+# update only replaces the plugin folder, so the CLI re-syncs these copies and
+# restarts omaleapd (see sync_install in bin/omaleap), and omaleapd refuses to
+# pair while the plugin folder holds different code than it is running.
+INSTALL_BIN = Path.home() / ".local" / "bin"
+INSTALL_STATE_PATH = CONFIG_DIR / "install.json"
+DAEMON_CODE_ID_PATH = RUNTIME_DIR / "daemon-code-id"
+CODE_FILES = ("omaleap", "omaleapd", "omaleap-unpark", "omaleap_lib.py")
 
 MCAST_GRP = "239.255.42.43"
 PAIR_PORT = 4243
@@ -183,6 +191,33 @@ def get_tailscale_info() -> dict[str, Any]:
     except Exception:
         pass
     return info
+
+
+def code_id(bin_dir: Path) -> str | None:
+    """SHA-256 over the OmaLeap code files in bin_dir, or None if any is missing."""
+    h = hashlib.sha256()
+    for name in CODE_FILES:
+        try:
+            data = (bin_dir / name).read_bytes()
+        except OSError:
+            return None
+        h.update(name.encode() + b"\0" + str(len(data)).encode() + b"\0" + data)
+    return h.hexdigest()
+
+
+def read_install_state() -> dict[str, Any]:
+    try:
+        data = json.loads(INSTALL_STATE_PATH.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def write_install_state(plugin_root: Path, cid: str) -> None:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = INSTALL_STATE_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"plugin_root": str(plugin_root), "code_id": cid}, indent=2), encoding="utf-8")
+    tmp.replace(INSTALL_STATE_PATH)
 
 
 def get_fingerprint() -> str | None:

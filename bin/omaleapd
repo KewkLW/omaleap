@@ -39,6 +39,17 @@ MAX_PAIR_SESSIONS = 16
 # person confirms the code too and sends /pair-commit. Nothing is saved before that.
 PAIR_COMMITS: dict[str, dict[str, object]] = {}
 PAIR_COMMIT_TTL = 180.0
+# Code this process loaded at start; compared against the plugin folder before pairing.
+LOADED_CODE_ID: str | None = None
+
+
+def code_is_stale() -> bool:
+    """True when the plugin folder recorded at install holds different code than this daemon runs."""
+    root = lib.read_install_state().get("plugin_root")
+    if not root:
+        return False
+    current = lib.code_id(Path(str(root)) / "bin")
+    return current is not None and current != LOADED_CODE_ID
 
 CLIP_STATE_LOCK = threading.Lock()
 LAST_CLIP_HASH = ""
@@ -568,6 +579,9 @@ class PairHandler(http.server.BaseHTTPRequestHandler):
         self._send_json(200, {"status": "ok", "url": url})
 
     def _handle_pair_init(self) -> None:
+        if code_is_stale():
+            self._send_json(503, {"error": "omaleap_update_pending"})
+            return
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
@@ -632,6 +646,9 @@ class PairHandler(http.server.BaseHTTPRequestHandler):
         })
 
     def _handle_pair_commit(self) -> None:
+        if code_is_stale():
+            self._send_json(503, {"error": "omaleap_update_pending"})
+            return
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
@@ -711,6 +728,9 @@ class PairHandler(http.server.BaseHTTPRequestHandler):
             return
         if self.path != "/pair-request":
             self._send_json(404, {"error": "not_found"})
+            return
+        if code_is_stale():
+            self._send_json(503, {"error": "omaleap_update_pending"})
             return
 
         try:
@@ -1017,6 +1037,12 @@ def run_udp_responder(port: int, stop_event: threading.Event) -> None:
 
 
 def main() -> int:
+    global LOADED_CODE_ID
+    LOADED_CODE_ID = lib.code_id(Path(__file__).resolve().parent)
+    try:
+        lib.DAEMON_CODE_ID_PATH.unlink(missing_ok=True)
+    except OSError:
+        pass
     cfg = lib.load_config()
     port = cfg["pair_port"]
     mode = cfg["mode"]
@@ -1044,6 +1070,12 @@ def main() -> int:
 
     http.server.ThreadingHTTPServer.allow_reuse_address = True
     server = http.server.ThreadingHTTPServer((bind_addr, port), PairHandler)
+    # Published only once listening, so `omaleap` sees a daemon that failed to start as not updated.
+    try:
+        lib.RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+        lib.DAEMON_CODE_ID_PATH.write_text(f"{LOADED_CODE_ID or ''}\n", encoding="utf-8")
+    except OSError:
+        pass
 
     def handle_sig(_signum, _frame) -> None:
         stop_event.set()

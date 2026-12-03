@@ -25,6 +25,8 @@ Then click the **OmaLeap** (`󰍺`) icon in your top bar and click **Set up OmaL
 
 `omaleap setup` installs `lan-mouse` from Arch `extra`, opens UFW ports `4242/udp` + `4243/tcp,udp` on LAN & Tailscale (if UFW is active), installs `~/.local/bin/omaleap*`, and enables `lan-mouse.service` + `omaleapd.service`.
 
+After a plugin update, the next `omaleap` command (the bar widget runs `status` on load) replaces those installed copies and restarts `omaleapd` if it was running older code. `omaleap pair` refuses to run until that has succeeded, and a running `omaleapd` refuses pairing requests while the plugin folder holds different code than it is running.
+
 ## Bar Widget
 
 - **Left-click (`󰍺`):** Open popup card (Active/Paused toggle, Linked machines & edge cycler, Scan/Link nearby machines, Clipboard sync toggle, Tailscale-only security toggle).
