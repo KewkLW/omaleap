@@ -233,31 +233,62 @@ USER_SYSTEMD = Path.home() / ".config" / "systemd" / "user"
 NAUTILUS_DST = Path.home() / ".local" / "share" / "nautilus-python" / "extensions" / "omaleap.py"
 
 
-def install_targets() -> list[tuple[Path, Path, int]]:
-    """(source in the plugin folder, installed copy, mode) for everything setup installs."""
-    t = [(PLUGIN_ROOT / "bin" / n, lib.INSTALL_BIN / n, 0o644 if n.endswith(".py") else 0o755) for n in lib.CODE_FILES]
-    t += [(PLUGIN_ROOT / "systemd" / u, USER_SYSTEMD / u, 0o644) for u in ("lan-mouse.service", "omaleapd.service")]
+LAUNCHERS = ("omaleap", "omaleapd", "omaleap-unpark")
+
+
+def launcher_text(name: str) -> bytes:
+    """~/.local/bin entry that runs the plugin folder's code, so a plugin update needs no copy step."""
+    import shlex
+    assert PLUGIN_ROOT is not None
+    target = shlex.quote(str(PLUGIN_ROOT / "bin" / name))
+    return (
+        "#!/bin/sh\n"
+        "# OmaLeap launcher written by `omaleap setup`. It runs the code in the plugin folder,\n"
+        "# so updating the plugin updates this command and the omaleapd service.\n"
+        f"exec python3 {target} \"$@\"\n"
+    ).encode()
+
+
+def install_targets() -> list[tuple[bytes, Path, int]]:
+    """(content, installed path, mode) for everything setup installs."""
+    assert PLUGIN_ROOT is not None
+    t = [(launcher_text(n), lib.INSTALL_BIN / n, 0o755) for n in LAUNCHERS]
+    t += [((PLUGIN_ROOT / "systemd" / u).read_bytes(), USER_SYSTEMD / u, 0o644) for u in ("lan-mouse.service", "omaleapd.service")]
     if (PLUGIN_ROOT / "nautilus" / "omaleap.py").exists():
-        t.append((PLUGIN_ROOT / "nautilus" / "omaleap.py", NAUTILUS_DST, 0o644))
+        t.append(((PLUGIN_ROOT / "nautilus" / "omaleap.py").read_bytes(), NAUTILUS_DST, 0o644))
     return t
 
 
 def install_copies() -> list[Path]:
-    """Copy every out-of-date file from the plugin folder into place (atomically). Returns what changed."""
+    """Write every out-of-date launcher, unit and extension (atomically). Returns what changed.
+
+    Earlier builds copied the code itself into ~/.local/bin; those copies are replaced by
+    launchers here and the stale library copy is removed.
+    """
+    assert PLUGIN_ROOT is not None
     changed = []
-    for src, dst, mode in install_targets():
-        if dst.exists() and dst.read_bytes() == src.read_bytes():
+    for content, dst, mode in install_targets():
+        if dst.exists() and dst.read_bytes() == content:
             continue
         dst.parent.mkdir(parents=True, exist_ok=True)
         tmp = dst.with_name(f".{dst.name}.omaleap-tmp")
-        shutil.copyfile(src, tmp)
+        tmp.write_bytes(content)
         tmp.chmod(mode)
         tmp.replace(dst)
         changed.append(dst)
-    cid = lib.code_id(lib.INSTALL_BIN)
+    old_lib = lib.INSTALL_BIN / "omaleap_lib.py"
+    if old_lib.exists():
+        old_lib.unlink()
+        changed.append(old_lib)
+    cid = lib.code_id(PLUGIN_ROOT / "bin")
     if cid:
         lib.write_install_state(PLUGIN_ROOT, cid)
     return changed
+
+
+def install_current() -> bool:
+    return all(dst.exists() and dst.read_bytes() == content for content, dst, _ in install_targets()) \
+        and not (lib.INSTALL_BIN / "omaleap_lib.py").exists()
 
 
 def service_active(name: str) -> bool:
@@ -300,7 +331,8 @@ def _sync_install_locked(res: dict[str, Any]) -> dict[str, Any]:
         if any(p.parent == USER_SYSTEMD for p in changed):
             subprocess.run(["systemctl", "--user", "daemon-reload"], check=True, timeout=10)
         restart = []
-        if daemon_was_active and (daemon_code_id() != plugin_cid or USER_SYSTEMD / "omaleapd.service" in changed):
+        if daemon_was_active and (daemon_code_id() != plugin_cid or USER_SYSTEMD / "omaleapd.service" in changed
+                                  or lib.INSTALL_BIN / "omaleapd" in changed):
             restart.append("omaleapd.service")
         if USER_SYSTEMD / "lan-mouse.service" in changed and service_active("lan-mouse.service"):
             restart.append("lan-mouse.service")
@@ -311,9 +343,9 @@ def _sync_install_locked(res: dict[str, Any]) -> dict[str, Any]:
         res["ok"] = False
         res["error"] = str(exc)
         return res
-    if lib.code_id(lib.INSTALL_BIN) != plugin_cid:
+    if not install_current():
         res["ok"] = False
-        res["error"] = "installed copies still differ from the plugin"
+        res["error"] = "installed launchers still differ from the plugin"
     elif daemon_was_active:
         # The daemon publishes its code id once it is listening; give a restart a moment.
         for _ in range(50):
@@ -1239,7 +1271,7 @@ def main() -> int:
             # run the command again on the updated files.
             os.environ["OMALEAP_REEXEC"] = "1"
             sys.stdout.flush()
-            os.execv(sys.executable, [sys.executable, str(here), *sys.argv[1:]])
+            os.execv(str(here), [str(here), *sys.argv[1:]])  # now a launcher for the plugin code
     return args.func(args)
 
 

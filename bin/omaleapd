@@ -43,13 +43,36 @@ PAIR_COMMIT_TTL = 180.0
 LOADED_CODE_ID: str | None = None
 
 
+CODE_EXIT_STATUS = 75  # non-zero, so Restart=on-failure brings omaleapd back on the new code
+
+
 def code_is_stale() -> bool:
-    """True when the plugin folder recorded at install holds different code than this daemon runs."""
-    root = lib.read_install_state().get("plugin_root")
-    if not root:
-        return False
-    current = lib.code_id(Path(str(root)) / "bin")
+    """True when the code on disk differs from what this daemon loaded at start.
+
+    The daemon normally runs from the plugin folder (through the ~/.local/bin launcher), so
+    a plugin update changes its own files. A daemon still running from an old copy in
+    ~/.local/bin compares against the plugin folder recorded at install instead.
+    """
+    here = Path(__file__).resolve().parent
+    src = here
+    if here == lib.INSTALL_BIN.resolve():
+        root = lib.read_install_state().get("plugin_root")
+        if root:
+            src = Path(str(root)) / "bin"
+    current = lib.code_id(src)
     return current is not None and current != LOADED_CODE_ID
+
+
+def run_code_watcher(stop_event: threading.Event, on_stale) -> None:
+    """Exit for a restart once the code on disk has changed (seen twice, 2 s apart, so a
+    checkout in progress is not caught half way)."""
+    seen = 0
+    while not stop_event.wait(2.0):
+        seen = seen + 1 if code_is_stale() else 0
+        if seen >= 2:
+            sys.stderr.write("[omaleapd] code changed on disk; exiting so systemd restarts on the new code\n")
+            on_stale()
+            return
 
 CLIP_STATE_LOCK = threading.Lock()
 LAST_CLIP_HASH = ""
@@ -1081,6 +1104,15 @@ def main() -> int:
         stop_event.set()
         threading.Thread(target=server.shutdown, daemon=True).start()
 
+    exit_status = {"code": 0}
+
+    def on_stale() -> None:
+        exit_status["code"] = CODE_EXIT_STATUS
+        stop_event.set()
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    threading.Thread(target=run_code_watcher, args=(stop_event, on_stale), daemon=True).start()
+
     signal.signal(signal.SIGTERM, handle_sig)
     signal.signal(signal.SIGINT, handle_sig)
 
@@ -1096,7 +1128,11 @@ def main() -> int:
             udp_thread.join(timeout=2)
         clip_thread.join(timeout=2)
         screensaver_thread.join(timeout=2)
-    return 0
+        try:
+            lib.DAEMON_CODE_ID_PATH.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return exit_status["code"]
 
 
 if __name__ == "__main__":

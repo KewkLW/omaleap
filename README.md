@@ -23,9 +23,9 @@ Then click the **OmaLeap** (`󰍺`) icon in your top bar and click **Set up OmaL
 ~/.config/omarchy/plugins/kewk.omaleap/bin/omaleap setup
 ```
 
-`omaleap setup` installs `lan-mouse` from Arch `extra`, opens UFW ports `4242/udp` + `4243/tcp,udp` on LAN & Tailscale (if UFW is active), installs `~/.local/bin/omaleap*`, and enables `lan-mouse.service` + `omaleapd.service`.
+`omaleap setup` installs `lan-mouse` from Arch `extra`, opens UFW ports `4242/udp` + `4243/tcp,udp` on LAN & Tailscale (if UFW is active), installs `~/.local/bin/omaleap*` launchers that run the plugin folder's code, and enables `lan-mouse.service` + `omaleapd.service`.
 
-After a plugin update, the next `omaleap` command (the bar widget runs `status` on load) replaces those installed copies and restarts `omaleapd` if it was running older code. `omaleap pair` refuses to run until that has succeeded, and a running `omaleapd` refuses pairing requests while the plugin folder holds different code than it is running.
+Because the launchers and the `omaleapd` service run the code in the plugin folder, a plugin update applies without the widget: `omaleapd` notices its code changed on disk, refuses pairing requests, and exits so systemd restarts it on the new code (within about 5 s). The `omaleap` CLI also checks the launchers and units on every command and restarts `omaleapd` if it is still on older code; `omaleap pair` refuses to run until that has succeeded. Installs from earlier builds, which copied the code into `~/.local/bin`, are switched to launchers the first time the plugin's CLI or widget runs. Pairing uses protocol v4, so a machine on an older build fails the handshake before anyone is prompted and before anything is saved.
 
 ## Bar Widget
 
