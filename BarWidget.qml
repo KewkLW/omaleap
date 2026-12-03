@@ -26,6 +26,7 @@ BarWidget {
   property bool pairingBusy: false
   property string pairingCode: ""
   property string pairingTarget: ""
+  property bool pairingConfirmed: false
   property string feedbackText: ""
 
   readonly property var edgeOrder: ["right", "left", "top", "bottom"]
@@ -68,10 +69,18 @@ BarWidget {
     if (!target) return
     pairingBusy = true
     pairingCode = ""
+    pairingConfirmed = false
     pairingTarget = root.plainSafe(peer.hostname || target)
     feedbackText = ""
     pairProc.command = [root.cliBin, "pair", String(target), "--edge", "right", "--json"]
     pairProc.running = true
+  }
+
+  function confirmPairingCode() {
+    if (!pairProc.running || pairingConfirmed || pairingCode.length === 0) return
+    pairingConfirmed = true
+    // The CLI saves trust only after reading this exact line (see confirm_code_locally).
+    pairProc.write("confirm " + pairingCode + "\n")
   }
 
   Translations {
@@ -127,6 +136,7 @@ BarWidget {
 
   Process {
     id: pairProc
+    stdinEnabled: true
     stderr: SplitParser {
       onRead: function(line) {
         var m = /^PAIR_CODE\s+([0-9]{3}-[0-9]{3})$/.exec(String(line || "").trim())
@@ -140,6 +150,7 @@ BarWidget {
         root.pairingBusy = false
         root.pairingCode = ""
         root.pairingTarget = ""
+        root.pairingConfirmed = false
         try {
           var d = JSON.parse(this.text)
           if (d.status === "linked" && d.client) {
@@ -155,6 +166,8 @@ BarWidget {
             }
           } else if (d.status === "plugin_missing") {
             root.feedbackText = strings.t("msg.pluginMissing").arg(root.plainSafe(d.target))
+          } else if (d.status === "cancelled") {
+            root.feedbackText = strings.t("msg.cancelled").arg(root.plainSafe(d.target))
           } else if (d.status === "declined") {
             root.feedbackText = strings.t("msg.declined").arg(root.plainSafe(d.target))
           } else if (d.message) {
@@ -169,6 +182,7 @@ BarWidget {
       root.pairingBusy = false
       root.pairingCode = ""
       root.pairingTarget = ""
+      root.pairingConfirmed = false
     }
   }
 
@@ -378,13 +392,21 @@ BarWidget {
 
         Text {
           textFormat: Text.PlainText
-          text: strings.t("msg.verifyCode").arg(root.pairingTarget).arg(root.pairingCode)
+          text: root.pairingConfirmed
+            ? strings.t("msg.waitingPeer").arg(root.pairingTarget).arg(root.pairingCode)
+            : strings.t("msg.verifyCode").arg(root.pairingTarget).arg(root.pairingCode)
           color: Commons.Color.popups.text
           font.family: Style.font.family
           font.pixelSize: Style.font.caption
           font.bold: true
           wrapMode: Text.WordWrap
           Layout.fillWidth: true
+        }
+
+        Button {
+          visible: !root.pairingConfirmed
+          text: strings.t("action.codesMatch")
+          onClicked: root.confirmPairingCode()
         }
 
         Button {

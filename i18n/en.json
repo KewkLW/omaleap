@@ -17,6 +17,7 @@
   "action.link": "Link",
   "action.linking": "Waiting...",
   "action.cancel": "Cancel",
+  "action.codesMatch": "Codes match",
   "action.unpair": "Unlink",
   "action.sendUrl": "Send URL",
   "action.restart": "Restart",
@@ -31,7 +32,9 @@
   "security.tailscalePrompt": "Tailscale detected — enable Tailscale only above for stricter security.",
   "security.installPrompt": "Want extra security? Click Secure with Tailscale below.",
   "msg.pluginMissing": "%1 needs OmaLeap installed first.",
-  "msg.verifyCode": "Verification code %2 — confirm this exact code matches on %1 before clicking Allow.",
+  "msg.verifyCode": "Code %2: check that %1 shows this exact code, then click Codes match here and Allow there.",
   "msg.linked": "Linked with %1 on %2 edge.",
-  "msg.declined": "Link request declined by %1."
+  "msg.declined": "Link request declined by %1.",
+  "msg.waitingPeer": "Code %2 confirmed here. Waiting for %1 to click Allow...",
+  "msg.cancelled": "Link with %1 cancelled; nothing was saved."
 }

@@ -246,6 +246,44 @@ def cmd_discover(args: argparse.Namespace) -> int:
     return 0
 
 
+CONFIRM_TIMEOUT_S = 120.0
+
+
+def confirm_code_locally(args: argparse.Namespace, code: str, target_name: str) -> bool:
+    """Require the person at THIS machine to confirm the code matched before trust is saved.
+
+    --json (the bar widget): the caller must write the line "confirm <code>" to stdin.
+    The code is part of the line so a stale or generic "yes" cannot confirm a
+    different pairing. Interactive terminal: type "yes". Anything else, EOF, or no
+    answer within CONFIRM_TIMEOUT_S counts as a refusal.
+    """
+    import select
+
+    if args.json:
+        print(f"PAIR_CONFIRM {code}", file=sys.stderr, flush=True)
+        try:
+            ready, _, _ = select.select([sys.stdin], [], [], CONFIRM_TIMEOUT_S)
+        except (OSError, ValueError):
+            return False
+        if not ready:
+            return False
+        line = sys.stdin.readline()
+        return line.strip() == f"confirm {code}"
+    if not sys.stdin.isatty():
+        print("Refusing to save trust: confirming the code needs an interactive terminal or --json with stdin.",
+              file=sys.stderr)
+        return False
+    print(f"Does {target_name} show the code {code}? Type yes to link, anything else cancels: ", end="", flush=True)
+    try:
+        ready, _, _ = select.select([sys.stdin], [], [], CONFIRM_TIMEOUT_S)
+    except (OSError, ValueError):
+        return False
+    if not ready:
+        print("", flush=True)
+        return False
+    return sys.stdin.readline().strip().lower() in ("yes", "y")
+
+
 def cmd_pair(args: argparse.Namespace) -> int:
     cfg = lib.load_config()
     port = cfg["pair_port"]
@@ -360,11 +398,11 @@ def cmd_pair(args: argparse.Namespace) -> int:
     print(f"PAIR_CODE {code}", file=sys.stderr, flush=True)
     send_notify(
         "OmaLeap — Verify Code",
-        f"Linking with {target_name}: {code} — confirm this exact code matches on {target_name} before accepting.",
+        f"Linking with {target_name}: {code}. Check this exact code shows on {target_name}, then confirm on both machines.",
     )
     if not args.json:
         print(f"Sending link request to {target_name} ({target_ip}) — verification code: {code}", flush=True)
-        print("Confirm that the exact same code appears on the other machine before accepting...", flush=True)
+        print("Check that the exact same code appears on the other machine; you will confirm it here too.", flush=True)
 
     local_info = lib.local_node_info()
     local_ips = [ip for ip in (local_info["lan_ip"], local_info["tailscale_ip"]) if ip]
@@ -433,6 +471,17 @@ def cmd_pair(args: argparse.Namespace) -> int:
             "target": info.get("hostname", target),
             "code": code,
             "message": "Peer pairing response failed authentication check; refusing to store secret.",
+        }
+        print(json.dumps(res, indent=2) if args.json else res["message"])
+        return 1
+
+    # The responder's person confirmed on their screen; the person here must confirm too.
+    if not confirm_code_locally(args, code, target_name):
+        res = {
+            "status": "cancelled",
+            "target": info.get("hostname", target),
+            "code": code,
+            "message": f"Codes were not confirmed on this machine; nothing was saved for {target_name}.",
         }
         print(json.dumps(res, indent=2) if args.json else res["message"])
         return 1

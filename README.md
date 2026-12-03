@@ -36,7 +36,7 @@ Then click the **OmaLeap** (`󰍺`) icon in your top bar and click **Set up OmaL
 ```bash
 omaleap status --json                    # Services, mode, Tailscale, linked clients
 omaleap discover --json                  # Scan LAN & Tailscale for nearby Omarchy machines
-omaleap pair <host-or-ip> --edge right   # Send link request (pops Allow/Decline on target)
+omaleap pair <host-or-ip> --edge right   # Send link request; compare the code, confirm here (type yes) and Allow on the target
 omaleap edge <host-or-id> left           # Move linked machine to another edge
 omaleap send <path>... [--to <host>]     # Send file(s) or folder(s) straight to ~/Downloads
 omaleap pause | resume | toggle          # Instant pause/resume
