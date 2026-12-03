@@ -396,6 +396,9 @@ def pairing_code(
     return f"{num // 1000:03d}-{num % 1000:03d}"
 
 
+# The -v4 labels mark the pairing protocol where both machines confirm the code and
+# the responder saves trust only on /pair-commit. A peer on an older protocol fails
+# the request MAC before anyone is prompted and before anything is saved.
 def pair_request_mac(
     peer_secret_hex: str,
     pair_id: str,
@@ -406,7 +409,7 @@ def pair_request_mac(
     edge: str,
 ) -> str:
     msg = (
-        f"pair-req-v3|{pair_id.lower()}|{req_fp.lower()}|{resp_fp.lower()}|"
+        f"pair-req-v4|{pair_id.lower()}|{req_fp.lower()}|{resp_fp.lower()}|"
         f"{req_pub_hex.lower()}|{resp_pub_hex.lower()}|{edge}"
     )
     return _hmac_v2(peer_secret_hex, msg)
@@ -441,7 +444,7 @@ def pair_response_mac(
     edge: str,
 ) -> str:
     msg = (
-        f"pair-resp-v3|{pair_id.lower()}|{resp_fp.lower()}|{req_fp.lower()}|"
+        f"pair-resp-v4|{pair_id.lower()}|{resp_fp.lower()}|{req_fp.lower()}|"
         f"{req_pub_hex.lower()}|{resp_pub_hex.lower()}|"
         f"{hostname}|{lan_ip}|{tailscale_ip}|{edge}"
     )

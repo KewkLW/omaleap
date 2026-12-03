@@ -214,11 +214,17 @@ def resolve_plugin_root() -> Path | None:
     """The plugin folder to install from. When this is the installed copy in ~/.local/bin,
     use the folder recorded at install time; None if that is unknown or gone."""
     here = Path(__file__).resolve().parent
+    recorded = lib.read_install_state().get("plugin_root")
     if here != lib.INSTALL_BIN.resolve():
-        return here.parent
-    root = lib.read_install_state().get("plugin_root")
-    if root and lib.code_id(Path(str(root)) / "bin"):
-        return Path(str(root))
+        root = here.parent
+        if recorded:
+            # Only the plugin folder the install came from may replace it, so running
+            # a development checkout never overwrites the installed copies.
+            return root if Path(str(recorded)).resolve() == root else None
+        # Installs made before install.json existed: adopt only the standard plugin location.
+        return root if root.parent == (Path.home() / ".config" / "omarchy" / "plugins").resolve() else None
+    if recorded and lib.code_id(Path(str(recorded)) / "bin"):
+        return Path(str(recorded))
     return None
 
 
@@ -294,7 +300,7 @@ def _sync_install_locked(res: dict[str, Any]) -> dict[str, Any]:
         if any(p.parent == USER_SYSTEMD for p in changed):
             subprocess.run(["systemctl", "--user", "daemon-reload"], check=True, timeout=10)
         restart = []
-        if daemon_was_active and daemon_code_id() != plugin_cid:
+        if daemon_was_active and (daemon_code_id() != plugin_cid or USER_SYSTEMD / "omaleapd.service" in changed):
             restart.append("omaleapd.service")
         if USER_SYSTEMD / "lan-mouse.service" in changed and service_active("lan-mouse.service"):
             restart.append("lan-mouse.service")
@@ -552,7 +558,11 @@ def cmd_pair(args: argparse.Namespace) -> int:
             "code": code,
             "detail": resp,
         }
-        print(json.dumps(res, indent=2) if args.json else f"Link request not accepted: {resp.get('reason') or resp.get('error')}")
+        if resp.get("error") == "invalid_pair_mac":
+            res["message"] = f"{target_name} runs a different OmaLeap version; update OmaLeap on both machines and try again."
+        elif resp.get("error") == "omaleap_update_pending":
+            res["message"] = f"{target_name} is finishing an OmaLeap update; try again in a moment."
+        print(json.dumps(res, indent=2) if args.json else res.get("message") or f"Link request not accepted: {resp.get('reason') or resp.get('error')}")
         return 1
 
     remote_fp = str(resp.get("fingerprint") or "").strip().lower()
@@ -1088,9 +1098,13 @@ def cmd_open(args: argparse.Namespace) -> int:
 
 
 def cmd_setup(args: argparse.Namespace) -> int:
-    if PLUGIN_ROOT is None:
+    # setup is the explicit way to choose which plugin folder the install follows.
+    global PLUGIN_ROOT
+    here = Path(__file__).resolve().parent
+    if here == lib.INSTALL_BIN.resolve():
         print("Run setup from the plugin folder: ~/.config/omarchy/plugins/kewk.omaleap/bin/omaleap setup")
         return 1
+    PLUGIN_ROOT = here.parent
     if not shutil.which("lan-mouse"):
         if not args.yes:
             ans = input("OmaLeap needs lan-mouse (Arch extra repo). Install with pacman? [Y/n] ").strip().lower()
@@ -1217,6 +1231,15 @@ def main() -> int:
         args.sync_result = sync_install()
         if not args.sync_result["ok"]:
             print(f"omaleap: installed copies are out of date: {args.sync_result['error']}", file=sys.stderr)
+        here = Path(__file__).resolve()
+        replaced_self = any(Path(p).resolve().parent == here.parent and Path(p).name in lib.CODE_FILES
+                            for p in args.sync_result["updated"])
+        if replaced_self and not os.environ.get("OMALEAP_REEXEC"):
+            # This process is the installed copy and still holds the old code in memory:
+            # run the command again on the updated files.
+            os.environ["OMALEAP_REEXEC"] = "1"
+            sys.stdout.flush()
+            os.execv(sys.executable, [sys.executable, str(here), *sys.argv[1:]])
     return args.func(args)
 
 
